@@ -221,3 +221,6 @@ __marimo__/
 
 # training data snapshots
 data/training
+
+# agent log rows that could not be written to Hopsworks
+data/logs_fallback/
