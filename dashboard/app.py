@@ -277,3 +277,40 @@ def render_eda() -> None:
         column.image(str(path), caption=path.stem.replace("_", " "), width="stretch")
 
 
+# ============================================================ explainability tab
+def render_explainability() -> None:
+    explanations, error = data.read_table(config.EXPLANATIONS, days=None)
+    notice(error)
+    if explanations.empty:
+        st.info("No explanations yet. `python -m src.explainability.explain_models` runs after every training run.")
+        return
+    target = st.selectbox("Forecast target", sorted(explanations["target"].unique()), format_func=lambda t: config.METRICS[t]["label"])
+    subset = explanations[explanations["target"] == target]
+    st.caption(f"Explanations come from a Random Forest explainer fitted on the same features and labels as the production models "
+               f"(training run {subset['training_run_id'].iloc[0]}). They show what drives this target in the data.")
+
+    shap_global = subset[(subset["method"] == "shap") & (subset["kind"] == "global")].sort_values("value").tail(15)
+    left, right = st.columns(2)
+    left.plotly_chart(px.bar(shap_global, x="value", y="feature", orientation="h", height=460, color_discrete_sequence=[ACCENT],
+                             title="SHAP: global importance (mean |SHAP|)"), width="stretch")
+    for method, title in (("shap", "SHAP: why the latest forecast is what it is"), ("lime", "LIME: independent check on the same row")):
+        local_rows = subset[(subset["method"] == method) & (subset["kind"] == "local")].sort_values("value")
+        if local_rows.empty:
+            continue
+        fig = px.bar(local_rows, x="value", y="feature", orientation="h", height=300, title=title,
+                     color=local_rows["value"] > 0, color_discrete_map={True: "#e8710a", False: ACCENT})
+        fig.update_layout(showlegend=False)
+        right.plotly_chart(fig, width="stretch")
+    if target == "wind_direction":
+        right.caption("Wind direction has two outputs (sin, cos), so only global importance is shown.")
+    else:
+        right.caption("Orange pushes the forecast up, teal pushes it down.")
+
+
+# ===================================================================== layout
+st.title("🌦️ AgentWeather · Karachi")
+st.caption("Hourly 24-hour forecasts for AQI, temperature, precipitation, humidity, UV and wind, with autonomous alert, report and drift agents.")
+tabs = st.tabs(["Forecast", "Agent activity", "Drift & models", "EDA", "Explainability"])
+for tab, render in zip(tabs, (render_forecast, render_agent_activity, render_drift_and_models, render_eda, render_explainability)):
+    with tab:
+        render()
