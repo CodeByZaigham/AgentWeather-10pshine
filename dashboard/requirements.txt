@@ -5,4 +5,6 @@ plotly
 requests
 python-dotenv
 pyarrow
+langchain-core
+langchain-groq
 hopsworks[python]>=5.2.3,<5.3
