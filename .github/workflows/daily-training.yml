@@ -1,0 +1,37 @@
+name: AgentWeather Daily Training
+
+# Runs once a day and whenever the Drift Agent asks for a retrain (workflow_dispatch).
+# Training runs here, not on a laptop: Hopsworks writes from GitHub runners are reliable.
+
+on:
+  schedule:
+    - cron: "20 21 * * *"   # 02:20 Karachi time, after the hourly ingestion has landed
+
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: "Why this run was started (filled in by the Drift Agent)"
+        required: false
+        default: "manual"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agentweather-training
+  cancel-in-progress: false
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+
+    env:
+      HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
+      HOPSWORKS_PROJECT: ${{ secrets.HOPSWORKS_PROJECT }}
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
