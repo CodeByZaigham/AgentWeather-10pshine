@@ -76,3 +76,55 @@ def forecast_figure(metric: str, forecast: pd.DataFrame, observed: pd.DataFrame,
     return fig
 
 
+def render_forecast() -> None:
+    ledger, error = data.read_table(config.FORECAST_LEDGER, days=3)
+    notice(error)
+    if ledger.empty:
+        st.info("No forecasts yet. The Forecast Agent writes one every hour.")
+        return
+    issued = ledger["issued_at"].max()
+    current = ledger[ledger["issued_at"] == issued]
+    observed, obs_error = data.recent_observations()
+    notice(obs_error)
+
+    fallback = set(current.loc[current["source"] != "champion", "metric"])
+    age = (utcnow() - issued) / pd.Timedelta(hours=1)
+    st.caption(f"Forecast issued {local(pd.Series([issued])).iloc[0]:%a %d %b %H:%M} Karachi time ({age:.1f} h ago) · "
+               f"covers the next 24 hours · {len(set(current['metric'])) - len(fallback)} of "
+               f"{len(set(current['metric']))} metrics from trained models"
+               + (f" · baseline only: {', '.join(sorted(fallback))}" if fallback else ""))
+
+    # --- news report
+    reports, error = data.read_table(config.REPORTS, days=14)
+    notice(error)
+    with st.container(border=True):
+        if reports.empty:
+            st.write("The first weather report is written at 06:00 Karachi time or when an alert appears.")
+        else:
+            latest = reports.sort_values("generated_at").iloc[-1]
+            st.markdown(f"### {latest['headline']}")
+            st.write(latest["body"])
+            st.caption(f"Written {local(pd.Series([latest['generated_at']])).iloc[0]:%a %H:%M} · trigger: {latest['trigger']} · "
+                       f"{'language model ' + latest['model'] if latest['text_source'] == 'llm' else 'template fallback (LLM unavailable)'}")
+
+    # --- headline numbers
+    def values(metric): return current.loc[current["metric"] == metric, "value"]
+    cards = st.columns(6)
+    cards[0].metric("AQI (peak)", f"{values('aqi').max():.0f}" if not values("aqi").empty else "n/a")
+    cards[1].metric("Temperature", f"{values('temperature').min():.0f}–{values('temperature').max():.0f} °C")
+    cards[2].metric("Rain total", f"{values('precipitation').sum():.1f} mm", help=f"Highest rain chance {values('rain_probability').max():.0f}%")
+    cards[3].metric("Humidity (avg)", f"{values('humidity').mean():.0f} %")
+    cards[4].metric("UV index (peak)", f"{values('uv_index').max():.0f}")
+    cards[5].metric("Wind (peak)", f"{values('wind_speed').max():.0f} km/h",
+                    help=f"Mostly from the {compass(circular_mean(values('wind_direction')))}")
+
+    # --- charts
+    layout = ["aqi", "temperature", "precipitation", "humidity", "uv_index", "wind_speed"]
+    for start in range(0, 6, 3):
+        for column, metric in zip(st.columns(3), layout[start:start + 3]):
+            if metric in set(current["metric"]):
+                column.plotly_chart(forecast_figure(metric, current, observed, metric in fallback), width="stretch")
+            else:
+                column.info(f"No {config.METRICS[metric]['label']} forecast available.")
+
+
