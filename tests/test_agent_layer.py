@@ -219,3 +219,51 @@ def test_llm_auth_error_stops_immediately_and_never_raises(tmp_path):
     assert store.read(config.AGENT_CALLS)["status"].tolist() == ["auth_error"]
 
 
+def test_llm_network_error_is_retried(tmp_path):
+    session = FakeSession([httpx.ConnectError("no route"), FakeResponse(200, "hello")])
+    store, llm = make_llm(tmp_path, session, models=("m1",))
+    result = ask(llm)
+    assert result.ok and session.calls == ["m1", "m1"]
+    store.flush()
+    assert sorted(store.read(config.AGENT_CALLS)["status"]) == ["connection_error", "success"]
+
+
+def test_llm_invalid_output_counts_as_failure(tmp_path):
+    session = FakeSession([FakeResponse(200, "not json")] * 4)
+    store, llm = make_llm(tmp_path, session)
+    result = ask(llm, validator=lambda value: (False, "nope"))
+    assert not result.ok and result.status == "invalid_output" and len(session.calls) == 4
+    store.flush()
+    calls = store.read(config.AGENT_CALLS)
+    assert set(calls["status"]) == {"invalid_output"} and set(calls["error_message"].str.contains("nope")) == {True}
+
+
+def test_llm_empty_reply_is_a_failure(tmp_path):
+    session = FakeSession([FakeResponse(200, "  ")] * 2)
+    store, llm = make_llm(tmp_path, session, models=("m1",))
+    result = ask(llm)
+    assert not result.ok and result.status == "empty_response"
+
+
+def test_llm_budget_exhausted_stops_without_calling(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "LLM_TOTAL_BUDGET_SECONDS", -1)
+    session = FakeSession([FakeResponse(200, "hello")])
+    store, llm = make_llm(tmp_path, session)
+    result = ask(llm)
+    assert not result.ok and result.status == "budget_exhausted" and session.calls == []
+
+
+def test_llm_without_key_is_logged_as_failure(tmp_path):
+    store, llm = make_llm(tmp_path, FakeSession([]), api_key="")
+    assert not ask(llm).ok
+    store.flush()
+    assert store.read(config.AGENT_FAILURES)["status"].tolist() == ["missing_api_key"]
+
+
+# ------------------------------------------------------------- alert rules
+def test_heat_index_matches_nws_table():
+    # NWS chart: 95 F (35 C) at 60 % RH feels like about 114 F (45.5 C)
+    assert heat_index_celsius(np.array([35.0]), np.array([60.0]))[0] == pytest.approx(45.5, abs=1.0)
+    assert heat_index_celsius(np.array([20.0]), np.array([50.0]))[0] == pytest.approx(20.0, abs=0.5)
+
+
