@@ -101,3 +101,35 @@ class FakeSession:
         return FakeResponse(500, "exhausted")
 
 
+def smart_session():
+    """Returns valid alert JSON or a valid report depending on what is asked."""
+
+    class Smart(FakeSession):
+        def respond(self, payload):
+            user = payload["messages"][1]["content"]
+            if "Hazards in the 24-hour forecast" in user:
+                hazards = [h["rule_id"] for h in json.loads(user.split("forecast:\n", 1)[1])]
+                body = {"alerts": [{"rule_id": r, "public": "LLM public message for " + r,
+                                    "sensitive_groups": "LLM sensitive message for " + r,
+                                    "outdoor_workers": "LLM worker message for " + r} for r in hazards]}
+                return FakeResponse(200, json.dumps(body))
+            return FakeResponse(200, "HEADLINE: Karachi braces for a scorching day\n" + ("Temperatures will climb sharply. " * 20))
+
+    return Smart([])
+
+
+def make_deps(tmp_path, features, *, session=None, api_key="key", engine=None, now=NOW, **kwargs):
+    store = LedgerStore("local", fallback_root=tmp_path / "fallback", local_root=tmp_path / "local")
+    llm = LLMClient(store, "run-test", api_key=api_key, models=["m1", "m2"], http_client=(session or smart_session()).client, retry_wait=False)
+    calls = {"dispatch": [], "notify": []}
+    deps = Deps(
+        store=store, llm=llm, run_id="run-test", now=now,
+        load_features=lambda: features, engine=engine,
+        validation_scores=kwargs.pop("validation_scores", lambda: {}),
+        notify_team=lambda t, b: calls["notify"].append(t) or "logged_only",
+        dispatch_retraining=lambda r: calls["dispatch"].append(r) or "retraining_triggered",
+        **kwargs,
+    )
+    return deps, calls
+
+
