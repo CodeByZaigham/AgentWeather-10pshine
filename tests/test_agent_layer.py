@@ -177,3 +177,45 @@ def ask(llm, **kwargs):
     return llm.invoke(agent="t", purpose="p", prompt=PROMPT, inputs={"word": "hello"}, parser=StrOutputParser(), **kwargs)
 
 
+def test_llm_retries_then_falls_over_to_next_model(tmp_path):
+    session = FakeSession([FakeResponse(429, "slow down"), FakeResponse(500, "boom"), FakeResponse(200, "hello")])
+    store, llm = make_llm(tmp_path, session)
+    result = ask(llm)
+    assert result.ok and result.value == "hello" and result.model == "m2" and result.attempts == 3
+    assert session.calls == ["m1", "m2", "m2"]   # 429: straight to the next model; 500: same model again
+    store.flush()
+    calls, failures = store.read(config.AGENT_CALLS), store.read(config.AGENT_FAILURES)
+    assert sorted(calls["status"]) == ["rate_limited", "server_error", "success"]
+    assert len(failures) == 2
+
+
+def test_llm_prompt_template_is_rendered_and_logged(tmp_path):
+    session = FakeSession([FakeResponse(200, "hello")])
+    store, llm = make_llm(tmp_path, session)
+    assert ask(llm).ok
+    system, human = session.requests[0]["messages"]
+    assert system["content"] == "You are terse. Reply {like: this}." and human["content"] == "Say hello."
+    store.flush()
+    row = store.read(config.AGENT_CALLS).iloc[0]
+    assert "[human]\nSay hello." in row["prompt"] and row["response"] == "hello" and row["latency_ms"] >= 0
+
+
+def test_llm_json_mode_sends_response_format_and_parses(tmp_path):
+    from langchain_core.output_parsers import JsonOutputParser
+
+    session = FakeSession([FakeResponse(200, "```json\n{\"a\": 1}\n```")])
+    store, llm = make_llm(tmp_path, session)
+    result = llm.invoke(agent="t", purpose="p", prompt=PROMPT, inputs={"word": "x"}, parser=JsonOutputParser(), json_mode=True)
+    assert result.ok and result.value == {"a": 1}
+    assert session.requests[0]["response_format"] == {"type": "json_object"}
+
+
+def test_llm_auth_error_stops_immediately_and_never_raises(tmp_path):
+    session = FakeSession([FakeResponse(401, "bad key")])
+    store, llm = make_llm(tmp_path, session, models=("m1", "m2", "m3"))
+    result = ask(llm)
+    assert not result.ok and result.status == "auth_error" and len(session.calls) == 1
+    store.flush()
+    assert store.read(config.AGENT_CALLS)["status"].tolist() == ["auth_error"]
+
+
