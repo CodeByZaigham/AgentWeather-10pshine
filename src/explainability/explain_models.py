@@ -42,3 +42,21 @@ from src.agents.store import LedgerStore, utcnow
 
 logger = logging.getLogger(__name__)
 
+MAX_TRAIN_ROWS = 12_000
+N_SHAP_ROWS = 600
+N_BACKGROUND_ROWS = 2_000
+TOP_GLOBAL = 20
+TOP_LOCAL = 10
+
+
+def _targets_array(target: str, frame: pd.DataFrame) -> np.ndarray:
+    if target == "wind_direction":
+        return frame[["target_sin", "target_cos"]].to_numpy(dtype=float)
+    return pd.to_numeric(frame["target_value"], errors="coerce").to_numpy(dtype=float)
+
+
+def _numeric(frame: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
+    values = frame[columns].apply(pd.to_numeric, errors="coerce")
+    return values.replace([np.inf, -np.inf], np.nan)
+
+
