@@ -203,3 +203,53 @@ def render_agent_activity() -> None:
         st.dataframe(failures[["time", "agent", "kind", "status", "fallback_used", "error_message"]], hide_index=True, width="stretch")
 
 
+# ============================================================ drift & models tab
+def render_drift_and_models() -> None:
+    drift, error = data.read_table(config.DRIFT_LOG, days=30)
+    notice(error)
+    st.subheader("Drift monitoring")
+    if drift.empty:
+        st.caption("The Drift Agent has not logged a check yet (it runs every 6 hours).")
+    else:
+        drift = drift.assign(time=local(drift["checked_at"]))
+        latest = drift[drift["checked_at"] == drift["checked_at"].max()]
+        cols = st.columns(3)
+        cols[0].metric("Checks in latest run", len(latest))
+        cols[1].metric("Drifting right now", int(latest["drifted"].sum()))
+        cols[2].metric("Drift events (30 days)", int(drift["drifted"].sum()))
+        for drift_type, title in (("data", "Data drift: PSI of live inputs vs seasonal training reference"),
+                                  ("model", "Model drift: recent error ÷ validation error")):
+            subset = drift[drift["drift_type"] == drift_type]
+            if subset.empty:
+                continue
+            plotted = subset.sort_values("time").assign(score=lambda d: d["score"].clip(lower=0.005))
+            fig = px.line(plotted, x="time", y="score", color="metric", markers=True, title=title + " (log scale)", height=330, log_y=True)
+            fig.add_hline(y=float(subset["threshold"].iloc[0]), line_dash="dash", line_color="#c5221f", annotation_text="threshold")
+            st.plotly_chart(fig, width="stretch")
+        events = drift[drift["drifted"] == 1].sort_values("time", ascending=False)
+        st.markdown("**Drift events and actions taken**")
+        if events.empty:
+            st.success("No drift events in the last 30 days.")
+        else:
+            st.dataframe(events[["time", "metric", "drift_type", "score", "threshold", "action"]], hide_index=True, width="stretch")
+
+    st.subheader("Models")
+    champions, evaluations, error = data.model_tables()
+    notice(error)
+    if champions.empty:
+        st.caption("No champion models promoted yet.")
+    else:
+        view = champions.assign(
+            improvement_vs_persistence=lambda d: 1 - d["validation_primary_score"] / d["baseline_validation_primary_score"]
+        )
+        st.dataframe(view[["target", "algorithm", "model_registry_version", "validation_primary_score",
+                           "baseline_validation_primary_score", "improvement_vs_persistence", "promoted_at"]]
+                     .sort_values("target"), hide_index=True, width="stretch",
+                     column_config={"improvement_vs_persistence": st.column_config.NumberColumn(format="percent")})
+    if not evaluations.empty:
+        with st.expander("All evaluated candidates"):
+            wanted = ["target", "algorithm", "validation_primary_score", "beats_persistence", "promoted", "evaluated_at"]
+            st.dataframe(evaluations[[c for c in wanted if c in evaluations]].sort_values(["target", "validation_primary_score"]),
+                         hide_index=True, width="stretch")
+
+
