@@ -60,3 +60,67 @@ def _numeric(frame: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
     return values.replace([np.inf, -np.inf], np.nan)
 
 
+def explain_target(
+    target: str,
+    train_df: pd.DataFrame,
+    validation_df: pd.DataFrame,
+    latest_row: pd.DataFrame,
+    feature_columns: list[str],
+    *,
+    training_run_id: str = "",
+    seed: int = 42,
+) -> list[dict]:
+    """Return explanation rows (see config.TABLES[EXPLANATIONS]) for one target."""
+    import shap
+
+    train_df = train_df.sort_values("timestamp").tail(MAX_TRAIN_ROWS)
+    usable = [c for c in feature_columns if _numeric(train_df, [c])[c].notna().any()]
+    imputer = SimpleImputer(strategy="median")
+    X_train = pd.DataFrame(imputer.fit_transform(_numeric(train_df, usable)), columns=usable)
+    y_train = _targets_array(target, train_df)
+
+    forest = RandomForestRegressor(
+        n_estimators=120, max_depth=12, min_samples_leaf=5, max_features=0.5, n_jobs=-1, random_state=seed
+    )
+    forest.fit(X_train, y_train)
+
+    sample = validation_df.sample(min(N_SHAP_ROWS, len(validation_df)), random_state=seed)
+    X_sample = pd.DataFrame(imputer.transform(_numeric(sample, usable)), columns=usable)
+    X_latest = pd.DataFrame(imputer.transform(_numeric(latest_row, usable)), columns=usable)
+
+    explainer = shap.TreeExplainer(forest)
+    sample_values = np.asarray(explainer.shap_values(X_sample, check_additivity=False))
+    # single output: (rows, features); two outputs: (rows, features, 2) or a list of two arrays
+    global_importance = np.abs(sample_values).mean(axis=0)
+    if global_importance.ndim == 2:
+        global_importance = global_importance.mean(axis=1)
+
+    now = utcnow()
+    base = {"target": target, "computed_at": now, "training_run_id": training_run_id}
+    rows = []
+    order = np.argsort(global_importance)[::-1][:TOP_GLOBAL]
+    for rank, index in enumerate(order, start=1):
+        rows.append({**base, "method": "shap", "kind": "global", "feature": usable[index],
+                     "value": float(global_importance[index]), "rank": rank, "n_samples": len(X_sample)})
+
+    if target != "wind_direction":
+        local_values = np.asarray(explainer.shap_values(X_latest, check_additivity=False)).reshape(-1)
+        for rank, index in enumerate(np.argsort(np.abs(local_values))[::-1][:TOP_LOCAL], start=1):
+            rows.append({**base, "method": "shap", "kind": "local", "feature": usable[index],
+                         "value": float(local_values[index]), "rank": rank, "n_samples": 1})
+
+        from lime.lime_tabular import LimeTabularExplainer
+
+        background = X_train.sample(min(N_BACKGROUND_ROWS, len(X_train)), random_state=seed)
+        lime_explainer = LimeTabularExplainer(
+            background.to_numpy(), feature_names=usable, mode="regression", discretize_continuous=True, random_state=seed
+        )
+        explanation = lime_explainer.explain_instance(
+            X_latest.iloc[0].to_numpy(), forest.predict, num_features=TOP_LOCAL, num_samples=1500
+        )
+        for rank, (index, weight) in enumerate(explanation.as_map()[1], start=1):
+            rows.append({**base, "method": "lime", "kind": "local", "feature": usable[index],
+                         "value": float(weight), "rank": rank, "n_samples": 1500})
+    return rows
+
+
