@@ -34,3 +34,70 @@ from src.agents.store import LedgerStore, coerce, utcnow
 NOW = pd.Timestamp("2026-12-23 20:30")  # 01:30 Karachi time: before the 06:00 daily report
 
 
+# ----------------------------------------------------------------- helpers
+def make_features(hours=24 * 500, end=None, hot=False, shift_live=0.0) -> pd.DataFrame:
+    end = end or NOW.floor("h") - pd.Timedelta(hours=1)
+    ts = pd.date_range(end=end, periods=hours, freq="h", tz="UTC").as_unit("us")
+    h = np.arange(hours)
+    rng = np.random.default_rng(0)
+    temperature = 23 + 5 * np.sin(2 * np.pi * (h % 24 - 8) / 24) + rng.normal(0, 0.5, hours)
+    if hot:
+        temperature[-48:] += 18
+    temperature[-24 * 7:] += shift_live
+    angle = np.radians(rng.uniform(200, 260, hours))
+    frame = pd.DataFrame(
+        {
+            "timestamp": ts,
+            "city": config.CITY,
+            "temperature": temperature,
+            "humidity": np.clip(60 + rng.normal(0, 8, hours), 5, 100),
+            "precipitation": np.where(rng.random(hours) < 0.03, rng.exponential(2, hours), 0.0),
+            "precipitation_probability": np.clip(rng.normal(15, 10, hours), 0, 100),
+            "uv_index": np.clip(5 * np.sin(2 * np.pi * (h % 24 - 6) / 24), 0, None),
+            "wind_speed": np.clip(rng.normal(18, 5, hours), 0, None),
+            "wind_sine": np.sin(angle),
+            "wind_cosine": np.cos(angle),
+            "aqi_mean": np.nan,
+        }
+    )
+    frame.loc[frame.index[-100:], "aqi_mean"] = 60.0
+    return frame
+
+
+class FakeResponse:
+    def __init__(self, status=200, content="", headers=None):
+        self.status, self.content, self.headers = status, content, headers or {}
+
+
+class FakeSession:
+    """A fake Groq server: an httpx client whose transport plays back a list of responses.
+
+    ChatGroq talks to it through the real Groq SDK, so status codes become the real
+    `groq.RateLimitError`, `groq.InternalServerError`, ... exceptions. A plan item can also be
+    an exception instance (e.g. httpx.ConnectError) to simulate a network failure.
+    """
+
+    def __init__(self, plan):
+        self.plan, self.calls, self.requests = list(plan), [], []
+        self.client = httpx.Client(transport=httpx.MockTransport(self._handle))
+
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        self.calls.append(payload["model"])
+        self.requests.append(payload)
+        item = self.respond(payload) if not self.plan else self.plan.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        if item.status != 200:
+            return httpx.Response(item.status, text=item.content, headers=item.headers)
+        body = {
+            "id": "chatcmpl-test", "object": "chat.completion", "created": 1, "model": payload["model"],
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": item.content}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }
+        return httpx.Response(200, json=body)
+
+    def respond(self, payload):
+        return FakeResponse(500, "exhausted")
+
+
