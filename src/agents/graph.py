@@ -70,3 +70,37 @@ def _report(state: AgentState, deps: Deps) -> dict:
     return report_agent.run(state, deps)
 
 
+def _finalize(state: AgentState, deps: Deps) -> dict:
+    updates = dict(state.get("updates", {}))
+    updates["last_run_at"] = str(deps.now)
+    updates["last_run_id"] = deps.run_id
+    updates["last_run_forecast_status"] = state.get("forecast_status", "failed")
+    deps.store.write_state(updates)
+    deps.store.flush()
+    return {}
+
+
+def build_graph(deps: Deps):
+    def route_after_alert(state: AgentState) -> str:
+        return "report_agent" if report_agent.report_trigger(state, deps) else "drift_agent"
+
+    graph = StateGraph(AgentState)
+    graph.add_node("load_state", lambda s: _load_state(s, deps))
+    graph.add_node("forecast_agent", _guard(forecast_agent.AGENT, forecast_agent.run, deps))
+    graph.add_node("alert_agent", _guard(alert_agent.AGENT, _alert, deps))
+    graph.add_node("report_agent", _guard(report_agent.AGENT, _report, deps))
+    graph.add_node("drift_agent", _guard(drift_agent.AGENT, drift_agent.run, deps))
+    graph.add_node("finalize", lambda s: _finalize(s, deps))
+
+    graph.add_edge(START, "load_state")
+    graph.add_edge("load_state", "forecast_agent")
+    graph.add_edge("forecast_agent", "alert_agent")
+    graph.add_conditional_edges("alert_agent", route_after_alert, {"report_agent": "report_agent", "drift_agent": "drift_agent"})
+    graph.add_edge("report_agent", "drift_agent")
+    graph.add_edge("drift_agent", "finalize")
+    graph.add_edge("finalize", END)
+    return graph.compile()
+
+
+def run_graph(deps: Deps) -> AgentState:
+    return build_graph(deps).invoke({})
