@@ -133,3 +133,47 @@ def make_deps(tmp_path, features, *, session=None, api_key="key", engine=None, n
     return deps, calls
 
 
+# ------------------------------------------------------------------- store
+def test_coerce_fills_missing_columns_with_stable_types():
+    frame = coerce(config.AGENT_FAILURES, [{"failure_id": "x", "timestamp": "2026-12-23T10:00:00Z"}])
+    assert list(frame.columns) == list(config.TABLES[config.AGENT_FAILURES]["schema"])
+    assert frame["error_message"].tolist() == [""]
+    assert str(frame["timestamp"].dtype) == "datetime64[us]"
+
+
+def test_local_store_round_trip_and_state(tmp_path):
+    store = LedgerStore("local", fallback_root=tmp_path / "f", local_root=tmp_path / "l")
+    store.write_state({"a": {"x": 1}, "b": [1, 2]})
+    store.flush()
+    store.write_state({"a": {"x": 2}})
+    store.flush()
+    assert store.read_state() == {"a": {"x": 2}, "b": [1, 2]}
+
+
+def test_failed_write_spills_to_disk_and_is_replayed(tmp_path):
+    store = LedgerStore("local", fallback_root=tmp_path / "f", local_root=tmp_path / "l")
+    store.append(config.AGENT_STATE, {"key": "k", "value_json": "1", "updated_at": utcnow()})
+    good_insert = store.backend.insert
+    store.backend.insert = lambda *a, **k: (_ for _ in ()).throw(OSError("HopsFS down"))
+    outcome = store.flush()
+    assert "spilled" in outcome[config.AGENT_STATE]
+    assert list((tmp_path / "f" / config.AGENT_STATE).glob("*.jsonl"))
+    store.backend.insert = good_insert
+    assert store.replay_fallback() == 1
+    assert store.read_state() == {"k": 1}
+    assert not list((tmp_path / "f" / config.AGENT_STATE).glob("*.jsonl"))
+
+
+# --------------------------------------------------------------------- LLM
+PROMPT = ChatPromptTemplate.from_messages([("system", "You are terse. Reply {{like: this}}."), ("human", "Say {word}.")])
+
+
+def make_llm(tmp_path, session, models=("m1", "m2"), api_key="k"):
+    store = LedgerStore("local", fallback_root=tmp_path / "f", local_root=tmp_path / "l")
+    return store, LLMClient(store, "r", api_key=api_key, models=list(models), http_client=session.client, retry_wait=False)
+
+
+def ask(llm, **kwargs):
+    return llm.invoke(agent="t", purpose="p", prompt=PROMPT, inputs={"word": "hello"}, parser=StrOutputParser(), **kwargs)
+
+
