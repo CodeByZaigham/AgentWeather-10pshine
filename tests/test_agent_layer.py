@@ -364,3 +364,45 @@ def test_forecast_uses_champion_where_available_and_labels_fallbacks(tmp_path):
     assert result.wide["humidity"].between(0, 100).all()
 
 
+# ------------------------------------------------------------- full graph
+def test_graph_end_to_end_with_llm(tmp_path):
+    features = make_features(hot=True)
+    deps, calls = make_deps(tmp_path, features)
+    final = run_graph(deps)
+    store = deps.store
+
+    assert final["forecast_status"] == "ok" and not final["errors"]
+    assert final["new_alert"] and {"heat_high", "heat_index_high"} <= {a["rule_id"] for a in final["alerts"]}
+    assert final["report"]["headline"].startswith("Karachi braces")
+
+    assert len(store.read(config.FORECAST_LEDGER)) > 150
+    alerts = store.read(config.ALERTS)
+    assert set(alerts["text_source"]) == {"llm"} and alerts["message_outdoor_workers"].str.startswith("LLM worker").all()
+    reports = store.read(config.REPORTS)
+    assert reports["trigger"].tolist() == ["new_alert"] and reports["text_source"].tolist() == ["llm"]
+    assert set(store.read(config.AGENT_CALLS)["status"]) == {"success"}
+    assert not store.read(config.DRIFT_LOG).empty
+    assert store.read_state()["last_alert_signature"] == final["alert_signature"]
+
+    # second run an hour later: same hazards -> no new alert, no LLM call, no report
+    llm_calls_before = len(store.read(config.AGENT_CALLS))
+    deps2, _ = make_deps(tmp_path, features, now=NOW + pd.Timedelta(hours=1))
+    second = run_graph(deps2)
+    assert not second["new_alert"] and second.get("report") is None
+    assert len(deps2.store.read(config.AGENT_CALLS)) == llm_calls_before
+    assert len(deps2.store.read(config.REPORTS)) == 1
+
+
+def test_graph_survives_llm_outage_with_templates(tmp_path):
+    session = FakeSession([FakeResponse(503, "down")] * 20)
+    deps, _ = make_deps(tmp_path, make_features(hot=True), session=session)
+    final = run_graph(deps)
+    store = deps.store
+    assert final["forecast_status"] == "ok"
+    assert set(store.read(config.ALERTS)["text_source"]) == {"template"}
+    reports = store.read(config.REPORTS)
+    assert reports["text_source"].tolist() == ["template"] and len(reports["body"].iloc[0]) > 200
+    failures = store.read(config.AGENT_FAILURES)
+    assert (failures["kind"] == "llm_call").sum() >= 4 and set(failures["status"]) == {"server_error"}
+
+
