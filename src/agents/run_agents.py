@@ -30,3 +30,31 @@ from src.agents.store import LedgerStore, utcnow
 logger = logging.getLogger("agentweather.agents")
 
 
+def build_deps(args) -> Deps:
+    run_id = pd.Timestamp.now(tz="UTC").strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:6]
+    store = LedgerStore(args.store)
+    llm = LLMClient(store, run_id, enabled=not args.no_llm)
+
+    engine = None
+    if not args.no_models:
+        from src.agents.forecasting import ChampionEngine
+
+        engine = ChampionEngine()
+
+    from src.agents.forecasting import load_feature_history
+
+    return Deps(
+        store=store,
+        llm=llm,
+        run_id=run_id,
+        now=utcnow(),
+        load_features=load_feature_history,
+        engine=engine,
+        validation_scores=engine.champion_scores if engine else (lambda: {}),
+        notify_team=notify.notify_team,
+        dispatch_retraining=notify.dispatch_retraining,
+        force_report=args.force_report,
+        force_drift=args.force_drift,
+    )
+
+
