@@ -306,3 +306,61 @@ def test_data_drift_flags_only_the_shifted_metric():
     assert drifted["temperature"]["drifted"] and not drifted["humidity"]["drifted"]
 
 
+def test_model_drift_compares_recent_error_with_validation_error():
+    features = make_features()
+    latest = features["timestamp"].max().tz_localize(None)
+    times = pd.date_range(end=latest, periods=72, freq="h")
+    actual = features.set_index(features["timestamp"].dt.tz_localize(None)).loc[times, "temperature"]
+
+    def ledger(error):
+        return pd.DataFrame({"issued_at": times - pd.Timedelta(hours=24), "forecast_timestamp": times,
+                             "metric": "temperature", "value": actual.to_numpy() + error, "source": "champion"})
+
+    good = model_drift_events(ledger(1.0), features, {"temperature": 1.0})[0]
+    bad = model_drift_events(ledger(3.0), features, {"temperature": 1.0})[0]
+    assert good["score"] == pytest.approx(1.0, abs=0.01) and not good["drifted"]
+    assert bad["score"] == pytest.approx(3.0, abs=0.01) and bad["drifted"]
+
+
+# --------------------------------------------------------------- forecasting
+class OneChampion:
+    """Serves a real sklearn artifact for temperature only (every other metric -> persistence)."""
+
+    def __init__(self, directory):
+        self.directory = directory
+
+    def champion(self, target):
+        if target != "temperature":
+            return None
+        meta = json.loads((self.directory / "metadata.json").read_text())
+        return self.directory, meta, {"model_registry_name": "t_forecaster", "model_registry_version": 7, "algorithm": "ridge"}
+
+
+def sklearn_artifact(features, folder: Path) -> Path:
+    columns = ["temperature", "humidity", "wind_speed"]
+    target = features["temperature"].shift(-24)
+    ok = target.notna()
+    model = make_pipeline(SimpleImputer(), Ridge()).fit(features.loc[ok, columns], target[ok])
+    folder.mkdir(parents=True)
+    joblib.dump(model, folder / "model.joblib")
+    (folder / "metadata.json").write_text(json.dumps({"artifact_type": "sklearn", "algorithm": "ridge", "feature_columns": columns}))
+    return folder
+
+
+def test_forecast_uses_champion_where_available_and_labels_fallbacks(tmp_path):
+    features = make_features()
+    engine = OneChampion(sklearn_artifact(features, tmp_path / "art"))
+    result = make_forecast(features, engine, issued_at=NOW, run_id="r")
+
+    ledger = pd.DataFrame(result.rows)
+    assert set(ledger["metric"]) == set(config.METRICS)
+    assert (ledger.groupby("metric").size() == 24).all()                 # 24 hours for every metric
+    sources = ledger.drop_duplicates("metric").set_index("metric")["source"]
+    assert sources["temperature"] == "champion" and sources["humidity"] == "persistence_fallback"
+    assert ledger.loc[ledger["metric"] == "temperature", "model_version"].eq(7).all()
+    assert result.wide.index.min() == features["timestamp"].iloc[-24].tz_localize(None) + pd.Timedelta(hours=24)
+    assert result.wide.index.max() == features["timestamp"].iloc[-1].tz_localize(None) + pd.Timedelta(hours=24)
+    assert result.wide["wind_direction"].between(0, 360).all()
+    assert result.wide["humidity"].between(0, 100).all()
+
+
