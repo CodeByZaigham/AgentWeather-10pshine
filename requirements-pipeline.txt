@@ -1,0 +1,19 @@
+# Everything the CI jobs need (agents + training + explainability).
+# torch is installed separately by the workflows from the CPU wheel index.
+pandas
+numpy
+scipy
+scikit-learn
+statsmodels
+joblib
+shap
+lime
+matplotlib
+pyarrow
+requests
+python-dotenv
+langgraph
+langchain-core
+langchain-groq
+hopsworks[python]>=5.2.3,<5.3
+pytest
