@@ -124,3 +124,44 @@ def explain_target(
     return rows
 
 
+def run(targets: list[str] | None, store_name: str, run_id: str | None) -> int:
+    from src.training.model_common import (
+        get_target_names, get_target_splits, load_training_context, target_is_eligible,
+    )
+
+    context = load_training_context(run_id=run_id)
+    latest = context.joined_data.sort_values("timestamp").tail(1)
+    store = LedgerStore(store_name)
+    written = 0
+    for target in targets or get_target_names():
+        if not target_is_eligible(context, target):
+            logger.warning("Skipping %s: not eligible for model training yet.", target)
+            continue
+        splits = get_target_splits(context, target)
+        rows = explain_target(
+            target, splits["train"], splits["validation"], latest, context.feature_columns,
+            training_run_id=context.run_id,
+        )
+        store.append(config.EXPLANATIONS, rows)
+        written += len(rows)
+        logger.info("%s: %s explanation rows (top feature: %s)", target, len(rows), rows[0]["feature"])
+    print(store.flush())
+    logger.info("Wrote %s explanation rows.", written)
+    return 0
+
+
+def main() -> int:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
+    parser = argparse.ArgumentParser(description="Compute SHAP/LIME explanations for each forecast target.")
+    parser.add_argument("--targets", nargs="*")
+    parser.add_argument("--store", choices=["auto", "hopsworks", "local"], default="auto")
+    parser.add_argument("--run-id", default=None, help="training run to explain (default: latest)")
+    args = parser.parse_args()
+    return run(args.targets, args.store, args.run_id)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
