@@ -406,3 +406,45 @@ def test_graph_survives_llm_outage_with_templates(tmp_path):
     assert (failures["kind"] == "llm_call").sum() >= 4 and set(failures["status"]) == {"server_error"}
 
 
+def test_daily_report_fires_after_six_am_local_once(tmp_path):
+    features = make_features()
+    morning = pd.Timestamp("2026-12-24 02:30")  # 07:30 Karachi
+    deps, _ = make_deps(tmp_path, features, now=morning)
+    assert run_graph(deps)["report"]["generated_at"]
+    assert deps.store.read(config.REPORTS)["trigger"].tolist() == ["daily"]
+    deps2, _ = make_deps(tmp_path, features, now=morning + pd.Timedelta(hours=1))
+    assert run_graph(deps2).get("report") is None
+
+
+def test_agent_exception_is_isolated_and_logged(tmp_path):
+    deps, _ = make_deps(tmp_path, make_features())
+    deps.load_features = lambda: (_ for _ in ()).throw(RuntimeError("feature store unreachable"))
+    final = run_graph(deps)
+    assert final["forecast_status"] == "failed"
+    assert {e["agent"] for e in final["errors"]} >= {"forecast_agent", "drift_agent"}
+    failures = deps.store.read(config.AGENT_FAILURES)
+    assert (failures["kind"] == "node_exception").sum() >= 2
+    assert deps.store.read_state()["last_run_forecast_status"] == "failed"
+
+
+def test_drift_triggers_one_retrain_then_respects_cooldown(tmp_path):
+    drifted = make_features(shift_live=9.0)
+    deps, calls = make_deps(tmp_path, drifted, force_drift=True)
+    first = run_graph(deps)
+    assert first["retrain_requested"] and len(calls["dispatch"]) == 1 and calls["notify"]
+    log = deps.store.read(config.DRIFT_LOG)
+    assert log.loc[log["drifted"] == 1, "action"].str.startswith("retraining_triggered").all()
+
+    deps2, calls2 = make_deps(tmp_path, drifted, force_drift=True, now=NOW + pd.Timedelta(hours=7))
+    second = run_graph(deps2)
+    assert not second["retrain_requested"] and calls2["dispatch"] == []
+    log2 = deps2.store.read(config.DRIFT_LOG)
+    assert (log2["action"] == "cooldown_active_no_new_retrain").any()
+
+
+def test_drift_check_is_skipped_inside_the_interval(tmp_path):
+    features = make_features()
+    deps, _ = make_deps(tmp_path, features, force_drift=True)
+    run_graph(deps)
+    deps2, _ = make_deps(tmp_path, features, now=NOW + pd.Timedelta(hours=1))
+    assert run_graph(deps2)["drift_events"] == []
