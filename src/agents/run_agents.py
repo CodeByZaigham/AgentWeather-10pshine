@@ -58,3 +58,38 @@ def build_deps(args) -> Deps:
     )
 
 
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run the AgentWeather agent graph once.")
+    parser.add_argument("--store", choices=["auto", "hopsworks", "local"], default="auto")
+    parser.add_argument("--force-report", action="store_true")
+    parser.add_argument("--force-drift", action="store_true")
+    parser.add_argument("--no-llm", action="store_true")
+    parser.add_argument("--no-models", action="store_true", help="skip the Model Registry; persistence baseline only")
+    args = parser.parse_args(argv)
+
+    load_dotenv()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
+
+    deps = build_deps(args)
+    final = run_graph(deps)
+
+    summary = {
+        "run_id": deps.run_id,
+        "forecast_status": final.get("forecast_status", "failed"),
+        "forecast_models": final.get("forecast_meta", {}).get("models", {}),
+        "forecast_notes": final.get("forecast_meta", {}).get("notes", []),
+        "active_alerts": [a["rule_id"] + f":L{a['level']}" for a in final.get("alerts", [])],
+        "new_alert": final.get("new_alert", False),
+        "report": (final.get("report") or {}).get("headline"),
+        "drift_checks": len(final.get("drift_events", [])),
+        "drifted": [f"{e['metric']}/{e['drift_type']}" for e in final.get("drift_events", []) if e["drifted"]],
+        "retrain_requested": final.get("retrain_requested", False),
+        "agent_errors": final.get("errors", []),
+        "log_writes": deps.store.last_flush,
+    }
+    print(json.dumps(summary, indent=2, default=str))
+    return 0 if summary["forecast_status"] == "ok" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
