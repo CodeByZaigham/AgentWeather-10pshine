@@ -1,0 +1,75 @@
+# AgentWeather, local / server deployment.
+#
+#   docker compose up --build                                   -> dashboard on http://localhost:8501
+#   docker compose --profile agents up -d --build               -> dashboard + the hourly agents loop
+#   docker compose --profile training run --rm training         -> one full training run, then exit
+#
+# Secrets are read from a .env file next to this file (it is never copied into an image):
+#   HOPSWORKS_API_KEY, HOPSWORKS_PROJECT, AQICN_API_TOKEN, GROQ_API_KEY
+#   optional: TEAM_WEBHOOK_URL, GROQ_MODELS, AGENT_INTERVAL_SECONDS
+
+name: agentweather
+
+x-secrets: &secrets
+  env_file:
+    - path: .env
+      required: false      # the dashboard still starts (empty) if the file is missing
+
+services:
+  dashboard:
+    <<: *secrets
+    build:
+      context: .
+      target: dashboard
+    image: agentweather-dashboard
+    ports:
+      - "8501:8501"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 40s
+      retries: 3
+
+  # Forecast, Alert, Report and Drift agents, once an hour. GitHub Actions already does this for the
+  # deployed project, so this service is optional (profile "agents") and meant for self-hosting.
+  agents:
+    <<: *secrets
+    profiles: ["agents"]
+    build:
+      context: .
+      target: pipeline
+    image: agentweather-pipeline
+    command:
+      - sh
+      - -c
+      - 'while true; do python -m src.agents.run_agents || echo "agent run failed, will retry next round"; sleep "$${AGENT_INTERVAL_SECONDS:-3600}"; done'
+    volumes:
+      - agent_logs:/app/data/logs_fallback
+    restart: unless-stopped
+    depends_on:
+      dashboard:
+        condition: service_healthy
+
+  # Daily training: prepare data -> baseline -> train/evaluate/promote -> SHAP and LIME.
+  # Hopsworks writes can fail from a home network (HopsFS), so GitHub Actions stays the main place for this.
+  training:
+    <<: *secrets
+    profiles: ["training"]
+    build:
+      context: .
+      target: pipeline
+    image: agentweather-pipeline
+    command:
+      - sh
+      - -c
+      - >
+        python -m src.training.prepare_training_data &&
+        python -m src.training.baseline &&
+        python -m src.training.evaluate_models &&
+        python -m src.explainability.explain_models
+    restart: "no"
+
+volumes:
+  agent_logs:
