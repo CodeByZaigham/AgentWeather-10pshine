@@ -267,3 +267,42 @@ def test_heat_index_matches_nws_table():
     assert heat_index_celsius(np.array([20.0]), np.array([50.0]))[0] == pytest.approx(20.0, abs=0.5)
 
 
+def test_hazard_levels_and_windows():
+    index = pd.date_range("2026-12-24 00:00", periods=24, freq="h")
+    wide = pd.DataFrame(
+        {"temperature": 30.0, "humidity": 50.0, "precipitation": 0.0, "rain_probability": 10.0,
+         "uv_index": 1.0, "wind_speed": 10.0, "wind_direction": 200.0, "aqi": 60.0}, index=index)
+    assert evaluate_hazards(wide) == []
+
+    wide.loc[index[14], ["temperature", "uv_index", "aqi"]] = [43.0, 9.0, 160.0]
+    wide.loc[index[5:8], "precipitation"] = 12.0           # 36 mm in total
+    found = {h["rule_id"]: h for h in evaluate_hazards(wide)}
+    assert found["heat_high"]["level"] == 2 and found["heat_high"]["peak_time"] == index[14]
+    assert found["uv_high"]["level"] == 2
+    assert found["aqi_high"]["level"] == 2
+    assert found["rain_rate_high"]["level"] == 1 and found["rain_total_24h"]["level"] == 1
+
+
+def test_wind_shift_needs_strong_wind():
+    index = pd.date_range("2026-12-24 00:00", periods=12, freq="h")
+    wide = pd.DataFrame({"wind_speed": 45.0, "wind_direction": [200.0] * 6 + [300.0] * 6}, index=index)
+    assert any(h["rule_id"] == "wind_shift" for h in evaluate_hazards(wide))
+    wide["wind_speed"] = 10.0
+    assert not any(h["rule_id"] == "wind_shift" for h in evaluate_hazards(wide))
+
+
+# -------------------------------------------------------------------- drift
+def test_psi_separates_shifted_from_same_distribution():
+    rng = np.random.default_rng(1)
+    reference = rng.normal(0, 1, 5000)
+    assert population_stability_index(reference, rng.normal(0, 1, 500)) < 0.1
+    assert population_stability_index(reference, rng.normal(2, 1, 500)) > 0.25
+
+
+def test_data_drift_flags_only_the_shifted_metric():
+    clean = {e["metric"]: e for e in data_drift_events(make_features())}
+    assert not clean["temperature"]["drifted"]
+    drifted = {e["metric"]: e for e in data_drift_events(make_features(shift_live=9.0))}
+    assert drifted["temperature"]["drifted"] and not drifted["humidity"]["drifted"]
+
+
