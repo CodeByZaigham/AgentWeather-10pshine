@@ -128,3 +128,78 @@ def render_forecast() -> None:
                 column.info(f"No {config.METRICS[metric]['label']} forecast available.")
 
 
+# =========================================================== agent activity tab
+def render_alerts() -> None:
+    state = data.read_state()
+    alerts = state.get("last_alerts", [])
+    st.subheader("Active alerts")
+    if not state:
+        st.caption("No agent state has been written yet.")
+    elif not alerts:
+        st.success("No weather hazards are forecast for the next 24 hours.")
+    for alert in alerts:
+        color = LEVEL_COLORS[alert["level"]]
+        with st.container(border=True):
+            st.markdown(f"<span style='color:{color};font-weight:700'>{alert['level_name'].upper()}</span> &nbsp; **{alert['title']}**"
+                        f" &nbsp; <span style='color:{MUTED}'>{alert.get('summary', '')}</span>", unsafe_allow_html=True)
+            columns = st.columns(3)
+            for column, (label, key) in zip(columns, (("General public", "public"), ("Sensitive groups", "sensitive_groups"),
+                                                      ("Outdoor workers", "outdoor_workers"))):
+                column.markdown(f"**{label}**")
+                column.write(alert["messages"][key])
+            st.caption("Wording: " + ("language model" if alert.get("text_source") == "llm" else "rule-based template"))
+
+
+def render_agent_activity() -> None:
+    state = data.read_state()
+    if state:
+        stamp = lambda key: (local(pd.Series([pd.Timestamp(state[key])])).iloc[0].strftime("%d %b %H:%M") if state.get(key) else "never")
+        cols = st.columns(5)
+        cols[0].metric("Last agent run", stamp("last_run_at"))
+        cols[1].metric("Forecast status", state.get("last_run_forecast_status", "n/a"))
+        cols[2].metric("Last report", stamp("last_report_at"))
+        cols[3].metric("Last drift check", stamp("last_drift_check_at"))
+        cols[4].metric("Last retrain request", stamp("last_retrain_trigger_at"))
+    render_alerts()
+
+    alerts, error = data.read_table(config.ALERTS, days=30)
+    notice(error)
+    with st.expander("Alert history (30 days)"):
+        if alerts.empty:
+            st.caption("No alerts recorded.")
+        else:
+            history = alerts.sort_values("issued_at", ascending=False).assign(issued=lambda d: local(d["issued_at"]))
+            st.dataframe(history[["issued", "title", "level_name", "status", "text_source", "message_public"]], hide_index=True, width="stretch")
+
+    st.subheader("LLM calls")
+    calls, error = data.read_table(config.AGENT_CALLS, days=30)
+    notice(error)
+    if calls.empty:
+        st.caption("No LLM calls recorded yet.")
+    else:
+        ok = calls["status"] == "success"
+        cols = st.columns(4)
+        cols[0].metric("Calls (30 days)", len(calls))
+        cols[1].metric("Success rate", f"{ok.mean():.0%}")
+        cols[2].metric("Median latency", f"{calls.loc[ok, 'latency_ms'].median():.0f} ms" if ok.any() else "n/a")
+        cols[3].metric("Failed calls", int((~ok).sum()))
+        left, right = st.columns([1, 2])
+        counts = calls.groupby(["agent", "status"]).size().reset_index(name="calls")
+        left.plotly_chart(px.bar(counts, x="agent", y="calls", color="status", title="Calls by agent and status", height=300), width="stretch")
+        calls = calls.sort_values("timestamp", ascending=False).assign(time=lambda d: local(d["timestamp"]))
+        right.dataframe(calls[["time", "agent", "purpose", "model", "status", "latency_ms"]].head(100), hide_index=True, width="stretch", height=300)
+        with st.expander("Inspect a call (full prompt and response)"):
+            picked = st.selectbox("Call", calls.head(50).index, format_func=lambda i: f"{calls.loc[i, 'time']:%d %b %H:%M} · {calls.loc[i, 'agent']} · {calls.loc[i, 'status']}")
+            st.text_area("Prompt", calls.loc[picked, "prompt"], height=200)
+            st.text_area("Response", calls.loc[picked, "response"] or calls.loc[picked, "error_message"], height=160)
+
+    st.subheader("Failed agent calls")
+    failures, error = data.read_table(config.AGENT_FAILURES, days=30)
+    notice(error)
+    if failures.empty:
+        st.success("No failed agent calls in the last 30 days.")
+    else:
+        failures = failures.sort_values("timestamp", ascending=False).assign(time=lambda d: local(d["timestamp"]))
+        st.dataframe(failures[["time", "agent", "kind", "status", "fallback_used", "error_message"]], hide_index=True, width="stretch")
+
+
