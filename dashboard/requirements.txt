@@ -1,0 +1,8 @@
+streamlit>=1.40
+pandas
+numpy
+plotly
+requests
+python-dotenv
+pyarrow
+hopsworks[python]>=5.2.3,<5.3
