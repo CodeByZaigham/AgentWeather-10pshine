@@ -33,3 +33,63 @@ def _due(state: AgentState, deps: Deps) -> bool:
     return last is None or deps.now - pd.Timestamp(last) >= pd.Timedelta(hours=config.DRIFT_CHECK_EVERY_HOURS)
 
 
+def run(state: AgentState, deps: Deps) -> dict:
+    if not _due(state, deps):
+        logger.info("%s: last check was less than %sh ago; skipping.", AGENT, config.DRIFT_CHECK_EVERY_HOURS)
+        return {"drift_events": [], "retrain_requested": False}
+
+    features = state.get("features")
+    if features is None:
+        features = deps.load_features()
+
+    events = data_drift_events(features)
+    ledger = deps.store.read(
+        config.FORECAST_LEDGER,
+        since=deps.now - pd.Timedelta(hours=config.MODEL_DRIFT_WINDOW_HOURS + 48),
+    )
+    events += model_drift_events(ledger, features, deps.validation_scores())
+
+    drifted = [e for e in events if e["drifted"]]
+    action_for_drifted = "none"
+    retrain_requested = False
+    updates = {"last_drift_check_at": str(deps.now)}
+
+    if drifted:
+        last_trigger = state.get("persisted", {}).get("last_retrain_trigger_at")
+        in_cooldown = last_trigger is not None and deps.now - pd.Timestamp(last_trigger) < pd.Timedelta(hours=config.RETRAIN_COOLDOWN_HOURS)
+        if in_cooldown:
+            action_for_drifted = "cooldown_active_no_new_retrain"
+        else:
+            lines = [
+                f"- {e['metric']} ({e['drift_type']} drift): score {e['score']:.2f} > threshold {e['threshold']}"
+                for e in drifted
+            ]
+            reason = "drift: " + ", ".join(f"{e['metric']}/{e['drift_type']}" for e in drifted)
+            notified = deps.notify_team(
+                f"AgentWeather drift detected ({len(drifted)} metric check(s))",
+                "The Drift Agent crossed its thresholds:\n" + "\n".join(lines) + f"\n\nRun: {deps.run_id}",
+            )
+            dispatched = deps.dispatch_retraining(reason)
+            action_for_drifted = f"{dispatched}; {notified}"
+            retrain_requested = dispatched == "retraining_triggered"
+            if dispatched in {"retraining_triggered", "retrain_recommended_no_github_credentials"}:
+                updates["last_retrain_trigger_at"] = str(deps.now)
+
+    for event in events:
+        deps.store.append(
+            config.DRIFT_LOG,
+            {
+                "checked_at": deps.now,
+                "metric": event["metric"],
+                "drift_type": event["drift_type"],
+                "score": event["score"],
+                "threshold": event["threshold"],
+                "drifted": event["drifted"],
+                "action": action_for_drifted if event["drifted"] else "none",
+                "details_json": json.dumps(event["details"], default=str),
+                "run_id": deps.run_id,
+            },
+        )
+
+    logger.info("%s: %s check(s), %s drifted, action=%s", AGENT, len(events), len(drifted), action_for_drifted)
+    return {"drift_events": events, "retrain_requested": retrain_requested, "updates": updates}
