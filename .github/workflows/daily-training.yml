@@ -35,3 +35,29 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements-pipeline.txt
+
+      - name: Show why this run started
+        run: echo "Trigger ${{ github.event_name }} - ${{ github.event.inputs.reason || 'schedule' }}"
+
+      - name: Prepare training data
+        run: python -m src.training.prepare_training_data
+
+      - name: Baseline
+        run: python -m src.training.baseline
+
+      - name: Train, evaluate and promote champions
+        run: python -m src.training.evaluate_models
+
+      - name: SHAP and LIME explanations
+        run: python -m src.explainability.explain_models
