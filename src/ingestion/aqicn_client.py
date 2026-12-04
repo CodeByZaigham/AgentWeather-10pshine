@@ -3,6 +3,8 @@ from dotenv import load_dotenv
 load_dotenv()
 import datetime
 
+KARACHI_STATION_IDS = [2738611, 401143,545017,401143,545422,545395,545503,544726,544699,3013795,545356,544681,544966,544948,545140,547342,2738611]  # add the rest as you collect them
+
 aqicn_api = os.getenv("AQICN_API_TOKEN")
 
 
@@ -57,3 +59,26 @@ def fetch_station(uid: int, now: float, max_age_hours: float):
     }, None
 
 
+def get_AQI(city: str = "Karachi", max_age_hours: int = 6) -> dict:
+    now = datetime.datetime.now(datetime.timezone.utc).timestamp()
+    ids = sorted(set(KARACHI_STATION_IDS) | discover_ids())
+
+    current, stale = [], []
+    for uid in ids:
+        record, stale_info = fetch_station(uid, now, max_age_hours)
+        if record:
+            current.append(record)
+        else:
+            stale.append(stale_info)
+
+    return {
+        "city": city,
+        "total_stations_checked": len(ids),
+        "current_stations_count": len(current),
+        "stale_stations_count": len(stale),
+        "stations": current,
+        "stale_stations": stale,
+    }
+
+data=get_AQI()
+print(data["stations"])
