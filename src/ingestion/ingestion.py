@@ -79,4 +79,24 @@ def save_aqi(stations):
 
     append_to_csv(records, AQI_FILE)
 
+def run_ingestion():
 
+    print("Fetching weather data...")
+
+    weather = get_weather("karachi")
+
+    save_weather(weather)
+
+    print("Weather data saved.")
+
+    print("Fetching AQI station data...")
+
+    stations = get_AQI()
+
+    save_aqi(stations["stations"])
+
+    print(f"Saved {len(stations)} AQI station observations.")
+
+
+if __name__ == "__main__":
+    run_ingestion()
