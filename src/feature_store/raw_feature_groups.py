@@ -60,3 +60,56 @@ def upload_weather(weather):
 
      print("Weather data uploaded to Hopsworks.")
 
+
+def upload_aqi(stations):
+
+     if not stations:
+          print("No AQI observations received.")
+          return
+
+     fs = get_feature_store()
+
+     ingestion_time = pd.Timestamp.now(
+          tz="UTC"
+     ).tz_localize(None)
+
+     records = []
+
+     for station in stations:
+
+          lat, lon = station["coordinates"]
+
+          records.append({
+               "station_id": int(station["station_id"]),
+               "timestamp": utc_timestamp(
+                    station["last_updated"]
+               ),
+               "ingestion_timestamp": ingestion_time,
+               "city": "Karachi",
+               "station": station["station"].strip(),
+               "aqi": station["aqi"],
+               "dominant_pollutant": station["dominant_pollutant"],
+               "pm25": station["pollutants"].get("pm25"),
+               "pm10": station["pollutants"].get("pm10"),
+               "latitude": lat,
+               "longitude": lon,
+               "raw_payload_json": json.dumps(station)
+          })
+
+     df = pd.DataFrame(records)
+
+     feature_group = fs.get_or_create_feature_group(
+          name="raw_aqi_observations",
+          version=1,
+          description="Raw AQICN monitoring station observations for Karachi",
+          primary_key=["station_id", "timestamp"],
+          event_time="timestamp",
+          online_enabled=False
+     )
+
+     feature_group.insert(
+          df,
+          write_options={"wait_for_job": True}
+     )
+
+     print(f"Uploaded {len(df)} AQI observations to Hopsworks.")
