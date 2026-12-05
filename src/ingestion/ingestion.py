@@ -1,9 +1,16 @@
-
+import logging
 import pandas as pd
 from pathlib import Path
 from datetime import datetime, timezone
 from openmeteo_client import get_weather
 from aqicn_client import get_AQI
+from src.feature_store.raw_feature_groups import (
+    upload_weather,
+    upload_aqi
+)
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -81,21 +88,42 @@ def save_aqi(stations):
 
 def run_ingestion():
 
-    print("Fetching weather data...")
+    errors = []
 
-    weather = get_weather("karachi")
+    # Weather ingestion
+    try:
+        logger.info("Fetching Open-Meteo data...")
 
-    save_weather(weather)
+        weather = get_weather()
 
-    print("Weather data saved.")
+        upload_weather(weather)
 
-    print("Fetching AQI station data...")
+        logger.info("Weather ingestion completed.")
 
-    stations = get_AQI()
+    except Exception as e:
+        logger.exception("Weather ingestion failed.")
+        errors.append(e)
 
-    save_aqi(stations["stations"])
+    # AQI ingestion
+    try:
+        logger.info("Fetching AQICN station data...")
 
-    print(f"Saved {len(stations)} AQI station observations.")
+        stations = get_AQI()
+
+        upload_aqi(stations["stations"])
+
+        logger.info(
+            f"AQI ingestion completed: {len(stations)} stations."
+        )
+
+    except Exception as e:
+        logger.exception("AQI ingestion failed.")
+        errors.append(e)
+
+    if errors:
+        raise RuntimeError(
+            f"Ingestion completed with {len(errors)} failure(s)."
+        )
 
 
 if __name__ == "__main__":
