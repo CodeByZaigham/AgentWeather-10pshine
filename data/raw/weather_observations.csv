@@ -1,0 +1,3 @@
+timestamp,ingestion_timestamp,city,temperature,humidity,precipitation,precipitation_probability,uv_index,wind_speed,wind_sine,wind_cosine
+2026-12-04T13:45:00+00:00,2026-12-04T13:47:39.814105+00:00,karachi,23.7,56,0.0,0,0.0,7.8,-0.9975640502598242,-0.06975647374412558
+2026-12-05T17:30:00+00:00,2026-12-05T17:31:47.716034+00:00,karachi,24.7,86,0.0,0,0.0,10.5,-0.8571673007021121,-0.5150380749100544
