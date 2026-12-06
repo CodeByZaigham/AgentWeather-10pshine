@@ -5,7 +5,7 @@ import numpy as np
 from datetime import datetime
 
 
-def get_weather(city: str) -> dict:
+def get_weather(city: str = "Karachi") -> dict:
     """Fetch current weather using Open-Meteo free API."""
 
     # Get city coordinates
@@ -75,6 +75,3 @@ def get_weather(city: str) -> dict:
         "wind_cosine":wind_cosine
         # "wind_direction":wind_direction
     }
-
-
-print(get_weather("Karachi"))

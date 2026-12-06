@@ -2,8 +2,8 @@ import logging
 import pandas as pd
 from pathlib import Path
 from datetime import datetime, timezone
-from openmeteo_client import get_weather
-from aqicn_client import get_AQI
+from src.ingestion.openmeteo_client import get_weather
+from src.ingestion.aqicn_client import get_AQI
 from src.feature_store.raw_feature_groups import (
     upload_weather,
     upload_aqi

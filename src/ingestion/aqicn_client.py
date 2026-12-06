@@ -79,6 +79,3 @@ def get_AQI(city: str = "Karachi", max_age_hours: int = 6) -> dict:
         "stations": current,
         "stale_stations": stale,
     }
-
-data=get_AQI()
-print(data["stations"])

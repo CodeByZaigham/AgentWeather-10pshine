@@ -50,7 +50,8 @@ def upload_weather(weather):
           description="Raw hourly weather observations for Karachi",
           primary_key=["city", "timestamp"],
           event_time="timestamp",
-          online_enabled=False
+          online_enabled=False,
+          time_travel_format="HUDI"
      )
 
      feature_group.insert(
@@ -104,7 +105,8 @@ def upload_aqi(stations):
           description="Raw AQICN monitoring station observations for Karachi",
           primary_key=["station_id", "timestamp"],
           event_time="timestamp",
-          online_enabled=False
+          online_enabled=False,
+          time_travel_format="HUDI"
      )
 
      feature_group.insert(
