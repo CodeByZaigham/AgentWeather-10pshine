@@ -1,0 +1,44 @@
+name: AgentWeather Hourly Ingestion
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agentweather-hourly-ingestion
+  cancel-in-progress: false
+
+jobs:
+  ingestion:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
+      HOPSWORKS_PROJECT: ${{ secrets.HOPSWORKS_PROJECT }}
+      AQICN_API_TOKEN: ${{ secrets.AQICN_API_TOKEN }}
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r injestion_requirements.txt
+
+      - name: Run ingestion pipeline
+        run: |
+          python -m src.ingestion.ingestion
