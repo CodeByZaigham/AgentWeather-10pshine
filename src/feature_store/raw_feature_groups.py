@@ -109,6 +109,23 @@ def upload_aqi(stations):
           time_travel_format="HUDI"
      )
 
+     # "-" represents missing or unavailable sensor data. PyArrow cannot convert '-' into an integer,
+     # This converts:
+     #      - "-" → <NA>
+     #      - "182" → 182
+     #      - "75" → 75
+     df = df.replace("-", None)
+
+     numeric_columns = [
+          "aqi",
+          "pm25",
+          "pm10",
+     ]
+
+     for col in numeric_columns:
+          if col in df.columns:
+               df[col] = pd.to_numeric(df[col], errors="coerce").astype("Int64")
+
      feature_group.insert(
           df,
           write_options={"wait_for_job": True}
