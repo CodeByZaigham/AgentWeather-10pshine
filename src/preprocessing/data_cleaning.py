@@ -11,6 +11,15 @@ WEATHER_NUMERIC_COLUMNS = [
     "wind_cosine",
 ]
 
+AQI_NUMERIC_COLUMNS = [
+    "aqi",
+    "pm25",
+    "pm10",
+    "latitude",
+    "longitude",
+]
+
+
 def normalize_timestamp(series):
     """
     Feature Store timestamps are stored as timezone-naive UTC.
@@ -20,6 +29,7 @@ def normalize_timestamp(series):
         pd.to_datetime(series, utc=True, errors="coerce")
         .dt.tz_localize(None)
     )
+
 
 def clean_weather_data(df):
     df = df.copy()
@@ -123,3 +133,63 @@ def clean_weather_data(df):
     result = pd.concat(cleaned_groups, ignore_index=True)
 
     return result.sort_values(["city", "timestamp"]).reset_index(drop=True)
+
+
+def clean_aqi_data(df):
+    df = df.copy()
+
+    required = [
+        "station_id",
+        "timestamp",
+        "city",
+        "station",
+        "aqi",
+        "pm25",
+        "pm10",
+    ]
+
+    missing = set(required) - set(df.columns)
+
+    if missing:
+        raise ValueError(
+            f"AQI data missing columns: {sorted(missing)}"
+        )
+
+    df["timestamp"] = normalize_timestamp(df["timestamp"])
+
+    df = df.dropna(
+        subset=["station_id", "timestamp", "city"]
+    )
+
+    df["station_id"] = pd.to_numeric(
+        df["station_id"],
+        errors="coerce",
+    )
+
+    df = df.dropna(subset=["station_id"])
+    df["station_id"] = df["station_id"].astype("int64")
+
+    for column in AQI_NUMERIC_COLUMNS:
+        if column in df.columns:
+            df[column] = pd.to_numeric(
+                df[column],
+                errors="coerce",
+            )
+
+    df["station"] = df["station"].astype(str).str.strip()
+
+    df = df[df["station"] != ""]
+
+    df = df.sort_values("timestamp")
+
+    # Keep the latest reading from each station in each UTC hour.
+    df["timestamp"] = df["timestamp"].dt.floor("h")
+
+    df = df.drop_duplicates(
+        subset=["station_id", "timestamp"],
+        keep="last",
+    )
+
+    return df.sort_values(
+        ["timestamp", "station_id"]
+    ).reset_index(drop=True)
