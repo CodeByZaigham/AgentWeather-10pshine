@@ -66,5 +66,95 @@ def fetch_historical_weather(start_date, end_date):
      return df
 
 
-print(fetch_historical_weather("2022-11-24" , "2026-12-06"))
+# print(fetch_historical_weather("2022-11-24" , "2026-12-06"))
+
+def prepare_weather_records(df):
+    ingestion_time = pd.Timestamp.now(tz="UTC").tz_localize(None)
+
+    # Convert Karachi local timestamps to timezone-naive UTC.
+    timestamps = (
+        pd.to_datetime(df["time"], utc=False)
+        .dt.tz_localize(TIMEZONE)
+        .dt.tz_convert("UTC")
+        .dt.tz_localize(None)
+    )
+
+    records = []
+
+    for index, row in df.iterrows():
+        direction = row["wind_direction"]
+
+        if pd.isna(direction):
+            wind_sine = None
+            wind_cosine = None
+        else:
+            radians = math.radians(float(direction))
+            wind_sine = math.sin(radians)
+            wind_cosine = math.cos(radians)
+
+        raw_payload = {
+            "source": "Open-Meteo Historical Forecast API",
+            "city": "Karachi",
+            "time": row["time"],
+            "temperature": row["temperature"],
+            "humidity": row["humidity"],
+            "precipitation": row["precipitation"],
+            "precipitation_probability": row["precipitation_probability"],
+            "uv_index": row["uv_index"],
+            "wind_speed": row["wind_speed"],
+            "wind_direction": direction,
+        }
+
+        records.append({
+            "city": "Karachi",
+            "timestamp": timestamps.iloc[index],
+            "ingestion_timestamp": ingestion_time,
+            "temperature": row["temperature"],
+            "humidity": row["humidity"],
+            "precipitation": row["precipitation"],
+            "precipitation_probability": row["precipitation_probability"],
+            "uv_index": row["uv_index"],
+            "wind_speed": row["wind_speed"],
+            "wind_sine": wind_sine,
+            "wind_cosine": wind_cosine,
+            "raw_payload_json": json.dumps(
+                raw_payload,
+                default=str
+            ),
+        })
+
+    return pd.DataFrame(records)
+
+def upload_weather_backfill(df):
+    if df.empty:
+        logger.warning("No historical weather records to upload.")
+        return
+
+    fs = get_feature_store()
+
+    feature_group = fs.get_feature_group(
+        name="raw_weather_observations",
+        version=1,
+    )
+
+    df["precipitation_probability"] = (
+    pd.to_numeric(
+        df["precipitation_probability"],
+        errors="coerce"
+    )
+    .round()
+    .astype("Int64")
+)
+
+    # Existing primary key: city + timestamp.
+    # Upsert prevents duplicate observation timestamps.
+    feature_group.insert(
+        df,
+        write_options={"wait_for_job": True},
+    )
+
+    logger.info(
+        "Uploaded %s historical weather observations.",
+        len(df),
+    )
 
