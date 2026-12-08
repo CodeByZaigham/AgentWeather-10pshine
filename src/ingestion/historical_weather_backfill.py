@@ -158,3 +158,62 @@ def upload_weather_backfill(df):
         len(df),
     )
 
+def backfill_weather(start_date, end_date):
+    current_date = date.fromisoformat(start_date)
+    final_date = date.fromisoformat(end_date)
+
+    if current_date > final_date:
+        raise ValueError("Start date must not be after end date.")
+
+    total_rows = 0
+
+    while current_date <= final_date:
+        chunk_end = min(
+            current_date + timedelta(days=29),
+            final_date,
+        )
+
+        logger.info(
+            "Fetching historical weather: %s to %s",
+            current_date,
+            chunk_end,
+        )
+
+        raw_df = fetch_historical_weather(
+            current_date.isoformat(),
+            chunk_end.isoformat(),
+        )
+
+        if raw_df.empty:
+            logger.warning(
+                "No records returned for %s to %s",
+                current_date,
+                chunk_end,
+            )
+        else:
+            prepared_df = prepare_weather_records(raw_df)
+            upload_weather_backfill(prepared_df)
+            total_rows += len(prepared_df)
+
+        current_date = chunk_end + timedelta(days=1)
+
+    logger.info(
+        "Weather backfill completed. Total rows processed: %s",
+        total_rows,
+    )
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+
+    start = os.getenv(
+        "BACKFILL_START_DATE",
+        "2024-11-07",
+    )
+
+    # Avoid requesting today's incomplete historical data.
+    end = os.getenv(
+        "BACKFILL_END_DATE",
+        (date.today() - timedelta(days=1)).isoformat(),
+    )
+
+    backfill_weather(start, end)
