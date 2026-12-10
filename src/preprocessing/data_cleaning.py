@@ -47,6 +47,8 @@ def clean_weather_data(df):
             f"Weather data missing columns: {sorted(missing)}"
         )
 
+    df = df[required].copy()
+
     df["timestamp"] = normalize_timestamp(df["timestamp"])
 
     df = df.dropna(subset=["timestamp", "city"])
@@ -154,6 +156,8 @@ def clean_aqi_data(df):
         raise ValueError(
             f"AQI data missing columns: {sorted(missing)}"
         )
+
+    df = df[required].copy()
 
     df["timestamp"] = normalize_timestamp(df["timestamp"])
 
