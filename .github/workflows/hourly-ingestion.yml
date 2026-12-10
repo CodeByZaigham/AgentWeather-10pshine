@@ -42,3 +42,7 @@ jobs:
       - name: Run ingestion pipeline
         run: |
           python -m src.ingestion.ingestion
+
+      - name: Run preprocessing pipeline
+        run: |
+          python -m src.preprocessing.dataset_builder --lookback-days 7
