@@ -61,4 +61,31 @@ def read_raw_data():
     return weather_df, aqi_df
 
 
+def upload_features(features):
+    fs = get_feature_store()
+
+    feature_group = fs.get_or_create_feature_group(
+        name="karachi_city_features",
+        version=1,
+        description=(
+            "Hourly cleaned and engineered Karachi "
+            "weather and air quality features"
+        ),
+        primary_key=["city", "timestamp"],
+        event_time="timestamp",
+        online_enabled=False,
+        time_travel_format="HUDI"
+    )
+
+    feature_group.insert(
+        features,
+        write_options={"wait_for_job": True},
+    )
+
+    logger.info(
+        "Uploaded %s processed feature rows to Hopsworks.",
+        len(features),
+    )
+
+
 
