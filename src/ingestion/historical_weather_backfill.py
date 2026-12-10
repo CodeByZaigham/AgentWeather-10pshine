@@ -207,7 +207,7 @@ if __name__ == "__main__":
 
     start = os.getenv(
         "BACKFILL_START_DATE",
-        "2024-11-07",
+        "2022-11-24",
     )
 
     # Avoid requesting today's incomplete historical data.
