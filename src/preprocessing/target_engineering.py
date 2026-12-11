@@ -52,3 +52,63 @@ def create_targets(df, horizon=24):
      return df
 
 
+def get_target_summary(df):
+     results = []
+
+     for target in TARGET_MAPPING:
+          results.append({
+               "target": target,
+               "available_rows": df[target].notna().sum(),
+               "missing_rows": df[target].isna().sum(),
+               "missing_percentage": (
+                    df[target].isna().mean() * 100
+               ),
+          })
+
+     return pd.DataFrame(results)
+
+
+def wind_direction_degrees(wind_sin, wind_cos):
+     degrees = np.degrees(
+          np.arctan2(wind_sin, wind_cos)
+     )
+
+     return (degrees + 360) % 360
+
+
+def main():
+     from src.feature_store.hopsworks_client import get_feature_store
+
+     fs = get_feature_store()
+
+     fg = fs.get_feature_group(
+          name="karachi_city_features",
+          version=1,
+     )
+
+     df = fg.read()
+
+     targeted = create_targets(df, horizon=24)
+
+     summary = get_target_summary(targeted)
+
+     print("\nTARGET AVAILABILITY")
+     print(summary.to_string(index=False))
+
+     targeted["target_wind_direction_degrees"] = (
+          wind_direction_degrees(
+               targeted["target_wind_sin"],
+               targeted["target_wind_cos"],
+          )
+     )
+
+     summary.to_csv(
+          "data/eda/reports/target_availability.csv",
+          index=False,
+     )
+
+     print("\nTarget engineering completed.")
+
+
+if __name__ == "__main__":
+     main()
