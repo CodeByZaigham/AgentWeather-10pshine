@@ -84,3 +84,34 @@ def validate_processed_features(
           )
 
      return data
+
+
+def validate_target_timestamps(
+     df: pd.DataFrame,
+     horizon_hours: int,
+     ) -> None:
+     """Ensure every generated label points to exactly t + horizon_hours."""
+     if "target_timestamp" not in df.columns:
+          raise ValueError("The target dataset has no target_timestamp column.")
+
+     expected = df["timestamp"] + pd.Timedelta(hours=horizon_hours)
+     mismatch = df["target_timestamp"].ne(expected)
+
+     if mismatch.any():
+          raise ValueError(
+               "Target timestamp validation failed: one or more labels do not "
+               f"refer to exactly {horizon_hours} hours after their feature timestamp."
+          )
+
+
+def get_numeric_feature_columns(
+     df: pd.DataFrame,
+     excluded_columns: set[str],
+) -> list[str]:
+     """Return numeric model input columns, excluding keys and target labels."""
+     return [
+          column
+          for column in df.columns
+          if column not in excluded_columns
+          and pd.api.types.is_numeric_dtype(df[column])
+     ]
