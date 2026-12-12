@@ -1,0 +1,21 @@
+{
+  "primary_key": [
+    "station_id",
+    "timestamp"
+  ],
+  "event_time": "timestamp",
+  "types": {
+    "station_id": "bigint",
+    "timestamp": "timestamp",
+    "ingestion_timestamp": "timestamp",
+    "city": "string",
+    "station": "string",
+    "aqi": "bigint",
+    "dominant_pollutant": "string",
+    "pm25": "bigint",
+    "pm10": "bigint",
+    "latitude": "double",
+    "longitude": "double",
+    "raw_payload_json": "string"
+  }
+}

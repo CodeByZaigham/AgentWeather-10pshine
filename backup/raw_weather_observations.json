@@ -1,0 +1,21 @@
+{
+  "primary_key": [
+    "city",
+    "timestamp"
+  ],
+  "event_time": "timestamp",
+  "types": {
+    "city": "string",
+    "timestamp": "timestamp",
+    "ingestion_timestamp": "timestamp",
+    "temperature": "double",
+    "humidity": "bigint",
+    "precipitation": "double",
+    "precipitation_probability": "bigint",
+    "uv_index": "double",
+    "wind_speed": "double",
+    "wind_sine": "double",
+    "wind_cosine": "double",
+    "raw_payload_json": "string"
+  }
+}
