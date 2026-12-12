@@ -51,7 +51,9 @@ def upload_weather(weather):
           primary_key=["city", "timestamp"],
           event_time="timestamp",
           online_enabled=False,
-          time_travel_format="HUDI"
+          time_travel_format="DELTA",
+          stream=False,
+          statistics_config=False
      )
 
      feature_group.insert(
@@ -106,7 +108,9 @@ def upload_aqi(stations):
           primary_key=["station_id", "timestamp"],
           event_time="timestamp",
           online_enabled=False,
-          time_travel_format="HUDI"
+          time_travel_format="DELTA",
+          stream=False,
+          statistics_config=False
      )
 
      # "-" represents missing or unavailable sensor data. PyArrow cannot convert '-' into an integer,

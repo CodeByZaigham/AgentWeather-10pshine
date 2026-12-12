@@ -74,7 +74,9 @@ def upload_features(features):
         primary_key=["city", "timestamp"],
         event_time="timestamp",
         online_enabled=False,
-        time_travel_format="HUDI"
+        time_travel_format="DELTA",
+        stream=False,
+        statistics_config=False
     )
 
     feature_group.insert(
