@@ -73,7 +73,6 @@ def upload_features(features):
         ),
         primary_key=["city", "timestamp"],
         event_time="timestamp",
-        operation="upsert",
         online_enabled=False,
         time_travel_format="HUDI"
     )
