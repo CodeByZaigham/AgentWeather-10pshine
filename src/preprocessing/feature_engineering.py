@@ -1,32 +1,46 @@
+
 import numpy as np
 import pandas as pd
+
+
+LOCAL_TIMEZONE = "Asia/Karachi"
 
 
 def add_time_features(df):
     df = df.copy()
 
-    timestamp = df["timestamp"]
+    # Keep the original timestamp in UTC.
+    timestamp = pd.to_datetime(
+        df["timestamp"],
+        utc=True,
+    )
 
-    df["hour"] = timestamp.dt.hour
-    df["day"] = timestamp.dt.day
-    df["day_of_week"] = timestamp.dt.dayofweek
-    df["month"] = timestamp.dt.month
+    # Calendar features use Karachi local time.
+    local_timestamp = timestamp.dt.tz_convert(
+        LOCAL_TIMEZONE
+    )
+
+    df["hour"] = local_timestamp.dt.hour
+    df["day"] = local_timestamp.dt.day
+    df["day_of_week"] = local_timestamp.dt.dayofweek
+    df["month"] = local_timestamp.dt.month
+
     df["is_weekend"] = (
-        timestamp.dt.dayofweek >= 5
+        local_timestamp.dt.dayofweek >= 5
     ).astype("int8")
 
-    # Cyclical hour encoding.
     df["hour_sin"] = np.sin(
         2 * np.pi * df["hour"] / 24
     )
+
     df["hour_cos"] = np.cos(
         2 * np.pi * df["hour"] / 24
     )
 
-    # Cyclical month encoding.
     df["month_sin"] = np.sin(
         2 * np.pi * (df["month"] - 1) / 12
     )
+
     df["month_cos"] = np.cos(
         2 * np.pi * (df["month"] - 1) / 12
     )
@@ -37,7 +51,11 @@ def add_time_features(df):
 def add_derived_features(df):
     df = df.copy()
 
-    df = df.sort_values("timestamp")
+    df = df.sort_values(
+        ["city", "timestamp"]
+        if "city" in df.columns
+        else ["timestamp"]
+    ).reset_index(drop=True)
 
     columns = [
         "temperature",
@@ -49,34 +67,63 @@ def add_derived_features(df):
         "pm10_mean",
     ]
 
+    if "city" in df.columns:
+        groups = df.groupby("city", sort=False)
+    else:
+        groups = None
+
     for column in columns:
         if column not in df.columns:
             continue
 
-        # Change compared with previous hour.
-        df[f"{column}_change_1h"] = df[column].diff()
+        if groups is not None:
+            df[f"{column}_change_1h"] = (
+                groups[column].diff()
+            )
+        else:
+            df[f"{column}_change_1h"] = (
+                df[column].diff()
+            )
 
-        # Rolling means include the current and previous observations.
         for window in [3, 6, 24]:
-            df[f"{column}_rolling_{window}h"] = (
-                df[column]
-                .rolling(
+
+            if groups is not None:
+                rolling = groups[column].transform(
+                    lambda series: series.rolling(
+                        window=window,
+                        min_periods=1,
+                    ).mean()
+                )
+            else:
+                rolling = df[column].rolling(
                     window=window,
                     min_periods=1,
-                )
-                .mean()
-            )
+                ).mean()
+
+            df[f"{column}_rolling_{window}h"] = rolling
 
     return df
 
 
 def build_features(weather_df, aqi_df):
-    # Weather provides the complete hourly timeline.
+
     weather_df = weather_df.copy()
     aqi_df = aqi_df.copy()
 
     if weather_df.empty:
-        raise ValueError("No weather records available.")
+        raise ValueError(
+            "No weather records available."
+        )
+
+    if weather_df["timestamp"].duplicated().any():
+        raise ValueError(
+            "Duplicate weather timestamps detected."
+        )
+
+    if aqi_df["timestamp"].duplicated().any():
+        raise ValueError(
+            "Duplicate aggregated AQI timestamps detected."
+        )
 
     features = weather_df.merge(
         aqi_df,
@@ -92,10 +139,13 @@ def build_features(weather_df, aqi_df):
     ).astype("int8")
 
     features["station_count"] = (
-        features["station_count"].fillna(0).astype("int64")
+        features["station_count"]
+        .fillna(0)
+        .astype("int64")
     )
 
     features = add_time_features(features)
+
     features = add_derived_features(features)
 
     return features.sort_values(
