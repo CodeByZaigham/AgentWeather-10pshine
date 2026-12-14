@@ -175,3 +175,131 @@ def persist_targets_to_feature_store(
         TARGET_GROUP_NAME,
     )
 
+
+def _finite_label_mask(
+    df: pd.DataFrame,
+    label_columns: list[str],
+) -> pd.Series:
+    values = df[label_columns].apply(
+        pd.to_numeric,
+        errors="coerce",
+    )
+    finite = np.isfinite(
+        values.to_numpy(dtype=float, na_value=np.nan)
+    ).all(axis=1)
+    return pd.Series(finite, index=df.index)
+
+
+def _split_target_dataset(
+    dataset: pd.DataFrame,
+) -> tuple[dict[str, pd.DataFrame], dict]:
+    """Split one target chronologically by its actual target timestamps."""
+    dataset = dataset.sort_values("target_timestamp").reset_index(drop=True)
+    row_count = len(dataset)
+
+    if row_count < 3:
+        empty = dataset.iloc[0:0].copy()
+        return (
+            {
+                "train": empty,
+                "validation": empty,
+                "test": empty,
+            },
+            {
+                "split_status": "insufficient_labeled_rows",
+                "train_cutoff": None,
+                "validation_cutoff": None,
+            },
+        )
+
+    train_end = int(np.floor(row_count * 0.70))
+    validation_end = int(np.floor(row_count * 0.85))
+
+    # Guarantee at least one row in each partition for small target datasets.
+    train_end = max(1, min(train_end, row_count - 2))
+    validation_end = max(train_end + 1, min(validation_end, row_count - 1))
+
+    splits = {
+        "train": dataset.iloc[:train_end].copy(),
+        "validation": dataset.iloc[train_end:validation_end].copy(),
+        "test": dataset.iloc[validation_end:].copy(),
+    }
+
+    split_metadata = {
+        "split_status": "created",
+        "train_cutoff": splits["train"]["target_timestamp"].max().isoformat(),
+        "validation_cutoff": splits["validation"]["target_timestamp"].max().isoformat(),
+    }
+
+    return splits, split_metadata
+
+
+def _build_single_target_dataset(
+    targeted: pd.DataFrame,
+    target_column: str,
+    feature_columns: list[str],
+    latest_observation_timestamp: pd.Timestamp,
+) -> tuple[dict[str, pd.DataFrame], dict]:
+    source_column = TARGET_MAPPING[target_column]
+
+    historical_mask = (
+        targeted["target_timestamp"]
+        <= latest_observation_timestamp
+    )
+    label_mask = _finite_label_mask(
+        targeted,
+        [target_column],
+    )
+
+    rows = targeted.loc[
+        historical_mask & label_mask
+    ].copy()
+
+    output_columns = [
+        "city",
+        "timestamp",
+        "target_timestamp",
+        *feature_columns,
+        target_column,
+    ]
+
+    dataset = rows[output_columns].copy().rename(
+        columns={target_column: "target_value"}
+    )
+    dataset["baseline_value"] = rows[source_column]
+
+    splits, split_metadata = _split_target_dataset(dataset)
+
+    baseline_count = int(dataset["baseline_value"].notna().sum())
+    eligibility = (
+        len(splits["train"]) >= MIN_TRAINING_ROWS
+        and len(splits["validation"]) >= MIN_VALIDATION_ROWS
+        and len(splits["test"]) >= MIN_TEST_ROWS
+    )
+
+    reason = None
+    if not eligibility:
+        reason = (
+            "Does not meet the initial sample-count gate: requires at least "
+            f"{MIN_TRAINING_ROWS} train, {MIN_VALIDATION_ROWS} validation, "
+            f"and {MIN_TEST_ROWS} test rows."
+        )
+
+    metadata = {
+        "target_columns": [target_column],
+        "source_columns": [source_column],
+        "labeled_rows": len(dataset),
+        "baseline_available_rows": baseline_count,
+        "train_rows": len(splits["train"]),
+        "validation_rows": len(splits["validation"]),
+        "test_rows": len(splits["test"]),
+        "eligible_for_model_training": bool(eligibility),
+        "eligibility_reason": reason,
+        **split_metadata,
+    }
+
+    return splits, metadata
+
+
+
+
