@@ -401,5 +401,182 @@ def _write_json(data: dict, path: Path) -> None:
     temporary_path.replace(path)
 
 
+def run_preparation() -> Path:
+    fs, raw_features = read_processed_features()
 
+    targeted = prepare_target_snapshot(raw_features)
+
+    latest_observation_timestamp = targeted["timestamp"].max()
+
+    excluded_columns = {
+        "city",
+        "timestamp",
+        "target_timestamp",
+        *TARGET_MAPPING.keys(),
+    }
+    feature_columns = get_numeric_feature_columns(
+        targeted,
+        excluded_columns=excluded_columns,
+    )
+
+    if not feature_columns:
+        raise ValueError("No numeric model input features were found.")
+
+    # Labels whose target time is later than the latest available observation
+    # belong to the forecast window. A continuous hourly series must produce
+    # exactly 24 such rows for this project design.
+    forecast_mask = (
+        targeted["target_timestamp"]
+        > latest_observation_timestamp
+    )
+    forecast_inputs = targeted.loc[forecast_mask].copy()
+
+    if len(forecast_inputs) != HORIZON_HOURS:
+        raise ValueError(
+            "Expected exactly 24 newest forecast-only input rows, but found "
+            f"{len(forecast_inputs)}. Check the hourly feature timeline."
+        )
+
+    forecast_columns = [
+        "city",
+        "timestamp",
+        "target_timestamp",
+        *feature_columns,
+    ]
+    forecast_inputs = forecast_inputs[forecast_columns].copy().rename(
+        columns={"target_timestamp": "forecast_timestamp"}
+    )
+
+    snapshot_id = datetime.now(timezone.utc).strftime(
+        "%Y%m%dT%H%M%S%fZ"
+    )
+    snapshot_dir = SNAPSHOT_ROOT / snapshot_id
+    datasets_dir = snapshot_dir / "datasets"
+
+    # Persist labels in Hopsworks, separate from the processed feature group.
+    # persist_targets_to_feature_store(fs, targeted)
+
+    # Save the exact source + target snapshot used by this preparation run.
+    _save_parquet(
+        targeted,
+        snapshot_dir / "target_snapshot.parquet",
+    )
+    _save_parquet(
+        forecast_inputs,
+        snapshot_dir / "forecast_inputs.parquet",
+    )
+
+    target_metadata = {}
+
+    for target_name, target_column in SINGLE_TARGETS.items():
+        splits, metadata = _build_single_target_dataset(
+            targeted=targeted,
+            target_column=target_column,
+            feature_columns=feature_columns,
+            latest_observation_timestamp=latest_observation_timestamp,
+        )
+
+        target_dir = datasets_dir / target_name
+        for split_name, split_df in splits.items():
+            _save_parquet(
+                split_df,
+                target_dir / f"{split_name}.parquet",
+            )
+
+        target_metadata[target_name] = metadata
+
+    wind_splits, wind_metadata = _build_wind_direction_dataset(
+        targeted=targeted,
+        feature_columns=feature_columns,
+        latest_observation_timestamp=latest_observation_timestamp,
+    )
+
+    wind_dir = datasets_dir / "wind_direction"
+    for split_name, split_df in wind_splits.items():
+        _save_parquet(
+            split_df,
+            wind_dir / f"{split_name}.parquet",
+        )
+
+    target_metadata["wind_direction"] = wind_metadata
+
+    metadata = {
+        "snapshot_id": snapshot_id,
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "city": EXPECTED_CITY,
+        "source_feature_group": FEATURE_GROUP_NAME,
+        "source_feature_group_version": FEATURE_GROUP_VERSION,
+        "target_feature_group": TARGET_GROUP_NAME,
+        "target_feature_group_version": TARGET_GROUP_VERSION,
+        "forecast_horizon_hours": HORIZON_HOURS,
+        "forecast_strategy": (
+            "Fixed 24-hour lead: each feature row at time t is paired with "
+            "the observed target at t+24h. The newest 24 feature rows map to "
+            "the next 24 forecast timestamps."
+        ),
+        "source_rows": len(targeted),
+        "feature_timestamp_start": targeted["timestamp"].min().isoformat(),
+        "feature_timestamp_end": latest_observation_timestamp.isoformat(),
+        "forecast_only_rows": len(forecast_inputs),
+        "forecast_timestamp_start": forecast_inputs["forecast_timestamp"].min().isoformat(),
+        "forecast_timestamp_end": forecast_inputs["forecast_timestamp"].max().isoformat(),
+        "feature_columns": feature_columns,
+        "target_mapping": TARGET_MAPPING,
+        "missing_value_policy": {
+            "target_labels": "Never impute. Rows with missing labels are excluded from that target dataset only.",
+            "input_features": "Preserve missing values in snapshots. Fit imputation transformers on training data only inside each model pipeline.",
+            "rain_probability": "Missing targets remain missing; never replace them with zero.",
+            "aqi": "Sparse AQI labels are retained, but the training eligibility gate prevents premature model training.",
+        },
+        "split_policy": {
+            "method": "chronological per target based on target_timestamp",
+            "train_ratio": 0.70,
+            "validation_ratio": 0.15,
+            "test_ratio": 0.15,
+            "shuffle": False,
+        },
+        "minimum_rows_for_training_eligibility": {
+            "train": MIN_TRAINING_ROWS,
+            "validation": MIN_VALIDATION_ROWS,
+            "test": MIN_TEST_ROWS,
+        },
+        "targets": target_metadata,
+    }
+
+    _write_json(metadata, snapshot_dir / "metadata.json")
+
+    latest_pointer = {
+        "snapshot_id": snapshot_id,
+        "metadata_path": str(snapshot_dir / "metadata.json").replace("\\", "/"),
+    }
+    _write_json(latest_pointer, SNAPSHOT_ROOT.parent / "latest_snapshot.json")
+
+    logger.info("Training snapshot saved to %s", snapshot_dir)
+    logger.info("Forecast-only rows prepared: %s", len(forecast_inputs))
+
+    for target_name, info in target_metadata.items():
+        logger.info(
+            "%s: labeled=%s, train=%s, validation=%s, test=%s, eligible=%s",
+            target_name,
+            info["labeled_rows"],
+            info["train_rows"],
+            info["validation_rows"],
+            info["test_rows"],
+            info["eligible_for_model_training"],
+        )
+
+    return snapshot_dir
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Prepare reproducible AgentWeather training datasets."
+    )
+    parser.parse_args()
+
+    run_preparation()
+
+
+if __name__ == "__main__":
+    main()
 
