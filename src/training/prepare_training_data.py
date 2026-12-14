@@ -86,4 +86,92 @@ def read_processed_features():
     logger.info("Retrieved %s processed feature rows.", len(features))
     return fs, features
 
+def prepare_target_snapshot(features: pd.DataFrame) -> pd.DataFrame:
+    """Validate features and create the required fixed 24-hour-ahead labels."""
+    features = validate_processed_features(
+        features,
+        expected_city=EXPECTED_CITY,
+    )
+
+    # Replace invalid numeric infinities with missing values. Do not impute
+    # feature values or target labels here; model-specific imputers will be
+    # fitted on the training split only.
+    numeric_columns = features.select_dtypes(include=["number"]).columns
+    features[numeric_columns] = features[numeric_columns].replace(
+        [np.inf, -np.inf],
+        np.nan,
+    )
+
+    existing_targets = [
+        column for column in TARGET_MAPPING if column in features.columns
+    ]
+    if existing_targets:
+        raise ValueError(
+            "The processed Feature Group unexpectedly already contains target "
+            f"columns: {existing_targets}. Keep generated labels in the separate "
+            f"'{TARGET_GROUP_NAME}' Feature Group."
+        )
+
+    targeted = create_targets(
+        features,
+        horizon=HORIZON_HOURS,
+    )
+
+    validate_target_timestamps(
+        targeted,
+        horizon_hours=HORIZON_HOURS,
+    )
+
+    return targeted
+
+
+def persist_targets_to_feature_store(
+    fs,
+    targeted: pd.DataFrame,
+) -> None:
+    """Persist target labels separately from the engineered feature group."""
+    target_columns = [
+        "city",
+        "timestamp",
+        "target_timestamp",
+        *TARGET_MAPPING.keys(),
+    ]
+
+    target_records = targeted[target_columns].copy()
+
+    # Hopsworks event-time columns are stored as UTC timestamps without a
+    # timezone marker in this project. Keep the local Parquet snapshot UTC-aware.
+    for column in ["timestamp", "target_timestamp"]:
+        target_records[column] = (
+            pd.to_datetime(target_records[column], utc=True)
+            .dt.tz_localize(None)
+        )
+
+    target_group = fs.get_or_create_feature_group(
+        name=TARGET_GROUP_NAME,
+        version=TARGET_GROUP_VERSION,
+        description=(
+            "Karachi training labels shifted exactly 24 hours ahead from "
+            "karachi_city_features"
+        ),
+        primary_key=["city", "timestamp"],
+        event_time="timestamp",
+        online_enabled=False,
+        time_travel_format="DELTA",
+        stream=False,
+        statistics_config=False,
+    )
+
+    target_group.insert(
+        target_records,
+        overwrite=False,
+        operation="upsert",
+        write_options={"wait_for_job": True},
+    )
+
+    logger.info(
+        "Persisted %s target rows to Feature Group %s.",
+        len(target_records),
+        TARGET_GROUP_NAME,
+    )
 
