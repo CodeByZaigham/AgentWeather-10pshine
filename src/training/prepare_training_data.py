@@ -301,5 +301,105 @@ def _build_single_target_dataset(
     return splits, metadata
 
 
+def _build_wind_direction_dataset(
+    targeted: pd.DataFrame,
+    feature_columns: list[str],
+    latest_observation_timestamp: pd.Timestamp,
+) -> tuple[dict[str, pd.DataFrame], dict]:
+    historical_mask = (
+        targeted["target_timestamp"]
+        <= latest_observation_timestamp
+    )
+    label_mask = _finite_label_mask(
+        targeted,
+        WIND_DIRECTION_TARGETS,
+    )
+
+    rows = targeted.loc[
+        historical_mask & label_mask
+    ].copy()
+
+    output_columns = [
+        "city",
+        "timestamp",
+        "target_timestamp",
+        *feature_columns,
+        *WIND_DIRECTION_TARGETS,
+    ]
+
+    dataset = rows[output_columns].copy().rename(
+        columns={
+            "target_wind_sin": "target_sin",
+            "target_wind_cos": "target_cos",
+        }
+    )
+    dataset["baseline_sin"] = rows["wind_sine"]
+    dataset["baseline_cos"] = rows["wind_cosine"]
+
+    splits, split_metadata = _split_target_dataset(dataset)
+
+    baseline_count = int(
+        dataset[["baseline_sin", "baseline_cos"]]
+        .notna()
+        .all(axis=1)
+        .sum()
+    )
+
+    eligibility = (
+        len(splits["train"]) >= MIN_TRAINING_ROWS
+        and len(splits["validation"]) >= MIN_VALIDATION_ROWS
+        and len(splits["test"]) >= MIN_TEST_ROWS
+    )
+
+    reason = None
+    if not eligibility:
+        reason = (
+            "Does not meet the initial sample-count gate: requires at least "
+            f"{MIN_TRAINING_ROWS} train, {MIN_VALIDATION_ROWS} validation, "
+            f"and {MIN_TEST_ROWS} test rows."
+        )
+
+    metadata = {
+        "target_columns": WIND_DIRECTION_TARGETS,
+        "source_columns": WIND_DIRECTION_BASELINES,
+        "labeled_rows": len(dataset),
+        "baseline_available_rows": baseline_count,
+        "train_rows": len(splits["train"]),
+        "validation_rows": len(splits["validation"]),
+        "test_rows": len(splits["test"]),
+        "eligible_for_model_training": bool(eligibility),
+        "eligibility_reason": reason,
+        "evaluation_metric": "circular_angular_error_degrees",
+        **split_metadata,
+    }
+
+    return splits, metadata
+
+
+def _save_parquet(df: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        df.to_parquet(
+            path,
+            index=False,
+            engine="pyarrow",
+            compression="snappy",
+        )
+    except ImportError as exc:
+        raise ImportError(
+            "Parquet snapshots require pyarrow. Install it with: pip install pyarrow"
+        ) from exc
+
+
+def _write_json(data: dict, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_suffix(path.suffix + ".tmp")
+    temporary_path.write_text(
+        json.dumps(data, indent=2, default=str),
+        encoding="utf-8",
+    )
+    temporary_path.replace(path)
+
+
 
 
