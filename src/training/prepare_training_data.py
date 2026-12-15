@@ -193,7 +193,16 @@ def _finite_label_mask(
 def _split_target_dataset(
     dataset: pd.DataFrame,
 ) -> tuple[dict[str, pd.DataFrame], dict]:
-    """Split one target chronologically by its actual target timestamps."""
+    """Create chronological splits with a 24-hour embargo at each boundary.
+
+    The 70/15/15 boundaries are first selected by chronological row order.
+    The validation and test forecast origins then start 24 hours after their
+    nominal boundaries. This ensures labels from the preceding split have
+    become observable before evaluation starts in the next split.
+
+    The embargo is time-based rather than a fixed row count, so it also works
+    when target availability is sparse (for example, AQI).
+    """
     dataset = dataset.sort_values("target_timestamp").reset_index(drop=True)
     row_count = len(dataset)
 
@@ -209,26 +218,64 @@ def _split_target_dataset(
                 "split_status": "insufficient_labeled_rows",
                 "train_cutoff": None,
                 "validation_cutoff": None,
+                "purge_gap_hours": HORIZON_HOURS,
+                "purged_validation_rows": 0,
+                "purged_test_rows": 0,
             },
         )
 
-    train_end = int(np.floor(row_count * 0.70))
-    validation_end = int(np.floor(row_count * 0.85))
+    # Integer arithmetic avoids floating-point rounding (for example,
+    # floor(1440 * 0.70) can become 1007 on some runtimes).
+    train_end = (row_count * 70) // 100
+    validation_end = (row_count * 85) // 100
 
-    # Guarantee at least one row in each partition for small target datasets.
+    # Guarantee at least one row in each nominal partition for small datasets.
     train_end = max(1, min(train_end, row_count - 2))
     validation_end = max(train_end + 1, min(validation_end, row_count - 1))
 
+    nominal_train = dataset.iloc[:train_end].copy()
+    nominal_validation = dataset.iloc[train_end:validation_end].copy()
+    nominal_test = dataset.iloc[validation_end:].copy()
+
+    validation_boundary = nominal_validation["timestamp"].min()
+    test_boundary = nominal_test["timestamp"].min()
+
+    validation_start = validation_boundary + pd.Timedelta(hours=HORIZON_HOURS)
+    test_start = test_boundary + pd.Timedelta(hours=HORIZON_HOURS)
+
+    # Keep validation examples only after the training labels are observable.
+    validation_mask = (
+        (dataset["timestamp"] >= validation_start)
+        & (dataset["timestamp"] < test_boundary)
+    )
+    validation = dataset.loc[validation_mask].copy()
+
+    # Keep test examples only after the validation labels are observable.
+    test = dataset.loc[dataset["timestamp"] >= test_start].copy()
+
     splits = {
-        "train": dataset.iloc[:train_end].copy(),
-        "validation": dataset.iloc[train_end:validation_end].copy(),
-        "test": dataset.iloc[validation_end:].copy(),
+        "train": nominal_train,
+        "validation": validation,
+        "test": test,
     }
 
     split_metadata = {
-        "split_status": "created",
-        "train_cutoff": splits["train"]["target_timestamp"].max().isoformat(),
-        "validation_cutoff": splits["validation"]["target_timestamp"].max().isoformat(),
+        "split_status": "created_with_24h_embargo",
+        "train_cutoff": (
+            splits["train"]["target_timestamp"].max().isoformat()
+            if not splits["train"].empty else None
+        ),
+        "validation_cutoff": (
+            splits["validation"]["target_timestamp"].max().isoformat()
+            if not splits["validation"].empty else None
+        ),
+        "validation_boundary_origin": validation_boundary.isoformat(),
+        "validation_first_origin_after_embargo": validation_start.isoformat(),
+        "test_boundary_origin": test_boundary.isoformat(),
+        "test_first_origin_after_embargo": test_start.isoformat(),
+        "purge_gap_hours": HORIZON_HOURS,
+        "purged_validation_rows": len(nominal_validation) - len(validation),
+        "purged_test_rows": len(nominal_test) - len(test),
     }
 
     return splits, split_metadata
@@ -454,7 +501,7 @@ def run_preparation() -> Path:
     datasets_dir = snapshot_dir / "datasets"
 
     # Persist labels in Hopsworks, separate from the processed feature group.
-    # persist_targets_to_feature_store(fs, targeted)
+    persist_targets_to_feature_store(fs, targeted)
 
     # Save the exact source + target snapshot used by this preparation run.
     _save_parquet(
@@ -534,6 +581,12 @@ def run_preparation() -> Path:
             "validation_ratio": 0.15,
             "test_ratio": 0.15,
             "shuffle": False,
+            "purge_gap_hours": HORIZON_HOURS,
+            "purge_rule": (
+                "Reserve the first 24 hours of forecast origins after each split boundary "
+                "so labels from the preceding split are observable before evaluation starts."
+            ),
+            "ratios_apply_before_purge": True,
         },
         "minimum_rows_for_training_eligibility": {
             "train": MIN_TRAINING_ROWS,
@@ -579,4 +632,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
