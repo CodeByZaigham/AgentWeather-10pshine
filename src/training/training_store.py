@@ -196,3 +196,172 @@ def read_run_feature_and_target_data(
     return features, targets
 
 
+def load_training_frame(
+    fs,
+    run_record: dict,
+    expected_city: str = "Karachi",
+    horizon_hours: int = 24,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Reconstruct model-ready rows from the two pinned Hopsworks snapshots."""
+    from src.preprocessing.target_engineering import TARGET_MAPPING
+    from src.training.data_validation import (
+        get_numeric_feature_columns,
+        validate_processed_features,
+        validate_target_timestamps,
+    )
+
+    features, targets = read_run_feature_and_target_data(fs, run_record)
+    features = features.copy()
+    features["city"] = features["city"].astype(str).str.strip()
+    features = validate_processed_features(
+        features,
+        expected_city=expected_city,
+    )
+
+    required_target_columns = {
+        "city",
+        "timestamp",
+        "target_timestamp",
+        *TARGET_MAPPING.keys(),
+    }
+    missing_target_columns = required_target_columns - set(targets.columns)
+    if missing_target_columns:
+        raise ValueError(
+            "Persisted target Feature Group is missing columns: "
+            f"{sorted(missing_target_columns)}"
+        )
+
+    targets = targets.copy()
+    targets["city"] = targets["city"].astype(str).str.strip()
+    for column in ("timestamp", "target_timestamp"):
+        targets[column] = pd.to_datetime(
+            targets[column],
+            utc=True,
+            errors="coerce",
+        )
+    if targets[["timestamp", "target_timestamp"]].isna().any().any():
+        raise ValueError("Persisted target Feature Group contains invalid timestamps.")
+    if targets.duplicated(subset=["city", "timestamp"]).any():
+        raise ValueError(
+            "Persisted target Feature Group contains duplicate city/timestamp keys."
+        )
+
+    target_columns = [
+        "city",
+        "timestamp",
+        "target_timestamp",
+        *TARGET_MAPPING.keys(),
+    ]
+    targets = targets[target_columns]
+
+    joined = features.merge(
+        targets,
+        on=["city", "timestamp"],
+        how="left",
+        validate="one_to_one",
+    )
+
+    missing_target_rows = int(joined["target_timestamp"].isna().sum())
+    if missing_target_rows:
+        raise ValueError(
+            f"{missing_target_rows} processed feature rows have no matching persisted "
+            "target record. Re-run prepare_training_data.py before evaluation."
+        )
+
+    validate_target_timestamps(joined, horizon_hours=horizon_hours)
+
+    excluded_columns = {
+        "city",
+        "timestamp",
+        "target_timestamp",
+        *TARGET_MAPPING.keys(),
+    }
+    feature_columns = get_numeric_feature_columns(
+        features,
+        excluded_columns=excluded_columns,
+    )
+
+    recorded_columns = run_record.get("feature_columns")
+    if recorded_columns:
+        recorded_columns = list(recorded_columns)
+        missing_recorded = set(recorded_columns) - set(features.columns)
+        if missing_recorded:
+            raise ValueError(
+                "The pinned feature snapshot does not contain all feature columns "
+                f"recorded for this run: {sorted(missing_recorded)}"
+            )
+        feature_columns = recorded_columns
+
+    if not feature_columns:
+        raise ValueError("No numeric model input features were found in Hopsworks.")
+
+    return joined, feature_columns
+
+
+def persist_baseline_metrics(fs, metrics: pd.DataFrame) -> None:
+    """Persist baseline evaluation metrics in a dedicated Feature Group."""
+    if metrics.empty:
+        raise ValueError("Cannot persist an empty baseline metrics DataFrame.")
+
+    group = fs.get_or_create_feature_group(
+        name=BASELINE_METRICS_GROUP_NAME,
+        version=BASELINE_METRICS_GROUP_VERSION,
+        description=(
+            "AgentWeather 24-hour persistence baseline metrics by training "
+            "run, target and chronological split."
+        ),
+        primary_key=["run_id", "target", "split"],
+        event_time="evaluation_timestamp",
+        online_enabled=False,
+        time_travel_format="DELTA",
+        stream=False,
+        statistics_config=False,
+    )
+
+    persisted = metrics.copy()
+    persisted["evaluation_timestamp"] = pd.to_datetime(
+        persisted["evaluation_timestamp"], utc=True
+    ).dt.tz_localize(None)
+
+    # Ensure metric columns have a numeric dtype, with missing metrics stored
+    # as NaN rather than Python None / mixed object columns.
+    if "n_samples" in persisted.columns:
+        persisted["n_samples"] = pd.to_numeric(
+            persisted["n_samples"], errors="coerce"
+        ).fillna(0).astype("int64")
+
+    numeric_columns = [
+        "rmse",
+        "mae",
+        "r2",
+        "sin_rmse",
+        "sin_mae",
+        "sin_r2",
+        "cos_rmse",
+        "cos_mae",
+        "cos_r2",
+        "circular_mae_degrees",
+        "circular_rmse_degrees",
+    ]
+    for column in numeric_columns:
+        if column in persisted.columns:
+            persisted[column] = pd.to_numeric(
+                persisted[column], errors="coerce"
+            ).astype(float)
+
+    group.insert(
+        persisted,
+        overwrite=False,
+        operation="upsert",
+        write_options={"wait_for_job": True},
+    )
+    logger.info(
+        "Persisted %s baseline metric records to %s.",
+        len(persisted),
+        BASELINE_METRICS_GROUP_NAME,
+    )
+
+
+def utc_iso(value: datetime) -> str:
+    """Return a normalized UTC ISO-8601 timestamp for Feature Group metadata."""
+    return value.astimezone(timezone.utc).isoformat()
