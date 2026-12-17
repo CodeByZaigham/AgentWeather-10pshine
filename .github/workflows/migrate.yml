@@ -10,6 +10,8 @@ jobs:
           python-version: "3.14"
       - run: pip install -r injestion_requirements.txt
       - run: python -m src.training.prepare_training_data
+      - run: python -m src.training.baseline
+
         env:
           HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
           HOPSWORKS_PROJECT: ${{ secrets.HOPSWORKS_PROJECT }}
