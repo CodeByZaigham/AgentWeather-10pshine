@@ -3,6 +3,9 @@ on: workflow_dispatch
 jobs:
   migrate:
     runs-on: ubuntu-latest
+    env:
+        HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
+        HOPSWORKS_PROJECT: ${{ secrets.HOPSWORKS_PROJECT }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -11,7 +14,3 @@ jobs:
       - run: pip install -r injestion_requirements.txt
       - run: python -m src.training.prepare_training_data
       - run: python -m src.training.baseline
-
-        env:
-          HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
-          HOPSWORKS_PROJECT: ${{ secrets.HOPSWORKS_PROJECT }}
