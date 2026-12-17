@@ -11,6 +11,7 @@ import pandas as pd
 
 FEATURE_GROUP_NAME = "karachi_city_features"
 FEATURE_GROUP_VERSION = 1
+TIME_TRAVEL_FORMAT = "DELTA"
 TARGET_GROUP_NAME = "karachi_training_targets"
 TARGET_GROUP_VERSION = 1
 TRAINING_RUN_GROUP_NAME = "karachi_training_runs"
@@ -43,24 +44,59 @@ def _get_group(fs, name: str, version: int):
     return fs.get_feature_group(name=name, version=version)
 
 
+def assert_delta_feature_group(feature_group, name: str) -> None:
+    """Fail early if a Feature Group is not configured for Delta time travel."""
+    actual_format = getattr(feature_group, "time_travel_format", None)
+    if str(actual_format).upper() != TIME_TRAVEL_FORMAT:
+        raise RuntimeError(
+            f"Feature Group '{name}' uses time_travel_format={actual_format!r}; "
+            f"AgentWeather training expects '{TIME_TRAVEL_FORMAT}'. "
+            "Hopsworks get_or_create_feature_group() does not modify the metadata "
+            "of an existing Feature Group. Create a new Feature Group version with "
+            "DELTA or migrate the existing group before continuing."
+        )
+
+
+def get_or_create_delta_feature_group(
+    fs,
+    *,
+    name: str,
+    version: int,
+    description: str,
+    primary_key: list[str],
+    event_time: str,
+):
+    """Get/create a non-online Delta Feature Group with project-wide defaults."""
+    feature_group = fs.get_or_create_feature_group(
+        name=name,
+        version=version,
+        description=description,
+        primary_key=primary_key,
+        event_time=event_time,
+        online_enabled=False,
+        time_travel_format=TIME_TRAVEL_FORMAT,
+        stream=False,
+        statistics_config=False,
+    )
+    assert_delta_feature_group(feature_group, name)
+    return feature_group
+
+
 def persist_training_run(
     fs,
     run_record: dict,
 ) -> None:
-    """Persist run metadata and Hudi time-travel references in Hopsworks."""
-    run_group = fs.get_or_create_feature_group(
+    """Persist run metadata and Delta time-travel references in Hopsworks."""
+    run_group = get_or_create_delta_feature_group(
+        fs,
         name=TRAINING_RUN_GROUP_NAME,
         version=TRAINING_RUN_GROUP_VERSION,
         description=(
             "AgentWeather training-run metadata, source Feature Group "
-            "versions, Hudi snapshot references, split policy and data readiness."
+            "versions, Delta snapshot references, split policy and data readiness."
         ),
         primary_key=["run_id"],
         event_time="created_at",
-        online_enabled=False,
-        time_travel_format="DELTA",
-        stream=False,
-        statistics_config=False,
     )
 
     record = dict(run_record)
@@ -85,6 +121,7 @@ def load_training_run(fs, run_id: str | None = None) -> dict:
         TRAINING_RUN_GROUP_NAME,
         TRAINING_RUN_GROUP_VERSION,
     )
+    assert_delta_feature_group(run_group, TRAINING_RUN_GROUP_NAME)
     runs = run_group.read()
 
     if runs is None or runs.empty:
@@ -136,9 +173,9 @@ def read_run_feature_and_target_data(
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Read feature and label Feature Groups at the exact run snapshots.
 
-    The two Feature Groups have independent Hudi timelines, so the run record
-    stores a separate wall-clock time for each. Falling back to their latest
-    state is deliberately not allowed: it would break reproducibility.
+    The two Delta Feature Groups have independent transaction histories, so
+    the run record stores a separate wall-clock time for each. Falling back to
+    their latest state is deliberately not allowed: it would break reproducibility.
     """
     feature_snapshot_time = _parse_wallclock_time(
         run_record["feature_read_wallclock_time"]
@@ -157,6 +194,8 @@ def read_run_feature_and_target_data(
         str(run_record.get("target_group_name", TARGET_GROUP_NAME)),
         int(run_record.get("target_group_version", TARGET_GROUP_VERSION)),
     )
+    assert_delta_feature_group(feature_group, FEATURE_GROUP_NAME)
+    assert_delta_feature_group(target_group, TARGET_GROUP_NAME)
 
     logger.info(
         "Reading %s v%s as of %s",
@@ -168,8 +207,8 @@ def read_run_feature_and_target_data(
         features = feature_group.read(wallclock_time=feature_snapshot_time)
     except Exception as exc:
         raise RuntimeError(
-            "Could not read the recorded processed-feature Hudi snapshot. "
-            "The run may be outside Hopsworks' active time-travel retention. "
+            "Could not read the recorded processed-feature Delta snapshot. "
+            "The referenced Delta files may have been removed by a VACUUM operation. "
             "No fallback to the latest data was attempted."
         ) from exc
 
@@ -183,8 +222,8 @@ def read_run_feature_and_target_data(
         targets = target_group.read(wallclock_time=target_snapshot_time)
     except Exception as exc:
         raise RuntimeError(
-            "Could not read the recorded training-target Hudi snapshot. "
-            "The run may be outside Hopsworks' active time-travel retention. "
+            "Could not read the recorded training-target Delta snapshot. "
+            "The referenced Delta files may have been removed by a VACUUM operation. "
             "No fallback to the latest data was attempted."
         ) from exc
 
@@ -303,7 +342,8 @@ def persist_baseline_metrics(fs, metrics: pd.DataFrame) -> None:
     if metrics.empty:
         raise ValueError("Cannot persist an empty baseline metrics DataFrame.")
 
-    group = fs.get_or_create_feature_group(
+    group = get_or_create_delta_feature_group(
+        fs,
         name=BASELINE_METRICS_GROUP_NAME,
         version=BASELINE_METRICS_GROUP_VERSION,
         description=(
@@ -312,10 +352,6 @@ def persist_baseline_metrics(fs, metrics: pd.DataFrame) -> None:
         ),
         primary_key=["run_id", "target", "split"],
         event_time="evaluation_timestamp",
-        online_enabled=False,
-        time_travel_format="DELTA",
-        stream=False,
-        statistics_config=False,
     )
 
     persisted = metrics.copy()
