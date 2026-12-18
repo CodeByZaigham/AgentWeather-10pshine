@@ -4,4 +4,4 @@ python-dotenv
 numpy
 hopsworks[python]>=5.2.3,<5.3
 pyarrow
-sklearn
+scikit-learn
