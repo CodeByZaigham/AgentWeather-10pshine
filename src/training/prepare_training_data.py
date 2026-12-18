@@ -11,10 +11,7 @@ from datetime import datetime, timezone
 import numpy as np
 import pandas as pd
 
-from src.preprocessing.target_engineering import (
-    TARGET_MAPPING,
-    create_targets,
-)
+from src.preprocessing.target_engineering import TARGET_MAPPING, create_targets
 from src.training.data_validation import (
     get_numeric_feature_columns,
     validate_processed_features,
@@ -33,6 +30,7 @@ from src.training.training_store import (
     TARGET_GROUP_NAME,
     TARGET_GROUP_VERSION,
     assert_delta_feature_group,
+    dataframe_fingerprint,
     get_feature_store,
     get_or_create_delta_feature_group,
     persist_training_run,
@@ -49,25 +47,27 @@ logger = logging.getLogger(__name__)
 
 
 def read_processed_features():
-    """Read one time-travel-pinned snapshot of processed features."""
+    """Read the latest processed feature state using the Hopsworks Python engine.
+
+    Important: the GitHub Actions connection uses engine="python". In the
+    current Hopsworks environment, reads with wallclock_time are rejected as
+    unsupported incremental queries. Calling read() without a timestamp is
+    supported and returns the latest Feature Group state.
+    """
     fs = get_feature_store()
     feature_group = fs.get_feature_group(
         name=FEATURE_GROUP_NAME,
         version=FEATURE_GROUP_VERSION,
     )
+    assert_delta_feature_group(feature_group, FEATURE_GROUP_NAME)
 
-    # Pin the source snapshot explicitly. This matters if a new hourly
-    # preprocessing job updates the Feature Group while training is running.
-    feature_read_wallclock_time = datetime.now(timezone.utc)
     logger.info(
-        "Reading %s v%s as of %s...",
+        "Reading latest state of %s v%s (Hopsworks Python engine)...",
         FEATURE_GROUP_NAME,
         FEATURE_GROUP_VERSION,
-        feature_read_wallclock_time.isoformat(),
     )
-    features = feature_group.read(
-        wallclock_time=feature_read_wallclock_time,
-    )
+    features = feature_group.read()
+    feature_read_at = datetime.now(timezone.utc)
 
     if features is None or features.empty:
         raise ValueError(
@@ -75,7 +75,7 @@ def read_processed_features():
         )
 
     logger.info("Retrieved %s processed feature rows.", len(features))
-    return fs, features, feature_read_wallclock_time
+    return fs, features, feature_read_at
 
 
 def prepare_target_snapshot(features: pd.DataFrame) -> pd.DataFrame:
@@ -87,8 +87,7 @@ def prepare_target_snapshot(features: pd.DataFrame) -> pd.DataFrame:
 
     numeric_columns = features.select_dtypes(include=["number"]).columns
     features[numeric_columns] = features[numeric_columns].replace(
-        [np.inf, -np.inf],
-        np.nan,
+        [np.inf, -np.inf], np.nan
     )
 
     existing_targets = [
@@ -101,14 +100,8 @@ def prepare_target_snapshot(features: pd.DataFrame) -> pd.DataFrame:
             f"'{TARGET_GROUP_NAME}' Feature Group."
         )
 
-    targeted = create_targets(
-        features,
-        horizon=HORIZON_HOURS,
-    )
-    validate_target_timestamps(
-        targeted,
-        horizon_hours=HORIZON_HOURS,
-    )
+    targeted = create_targets(features, horizon=HORIZON_HOURS)
+    validate_target_timestamps(targeted, horizon_hours=HORIZON_HOURS)
     return targeted
 
 
@@ -116,12 +109,7 @@ def persist_targets_to_feature_store(
     fs,
     targeted: pd.DataFrame,
 ) -> datetime:
-    """Upsert target labels separately from the engineered feature group.
-
-    Returns a wall-clock timestamp taken after the Hopsworks write completes.
-    The run metadata uses it to read the target Feature Group at this exact
-    Delta state later, rather than relying on whatever its latest state becomes.
-    """
+    """Upsert target labels and return the time at which the write completed."""
     target_columns = [
         "city",
         "timestamp",
@@ -130,11 +118,10 @@ def persist_targets_to_feature_store(
     ]
     target_records = targeted[target_columns].copy()
 
-    # This project stores timestamps in Hopsworks as UTC-naive datetimes.
+    # Keep Hopsworks timestamps UTC-naive, matching the existing project schema.
     for column in ("timestamp", "target_timestamp"):
         target_records[column] = (
-            pd.to_datetime(target_records[column], utc=True)
-            .dt.tz_localize(None)
+            pd.to_datetime(target_records[column], utc=True).dt.tz_localize(None)
         )
 
     target_group = get_or_create_delta_feature_group(
@@ -148,7 +135,6 @@ def persist_targets_to_feature_store(
         primary_key=["city", "timestamp"],
         event_time="timestamp",
     )
-
     target_group.insert(
         target_records,
         overwrite=False,
@@ -156,13 +142,13 @@ def persist_targets_to_feature_store(
         write_options={"wait_for_job": True},
     )
 
-    target_read_wallclock_time = datetime.now(timezone.utc)
+    target_write_completed_at = datetime.now(timezone.utc)
     logger.info(
         "Persisted %s target rows to %s.",
         len(target_records),
         TARGET_GROUP_NAME,
     )
-    return target_read_wallclock_time
+    return target_write_completed_at
 
 
 def _prepare_run_metadata(
@@ -170,12 +156,21 @@ def _prepare_run_metadata(
     feature_columns: list[str],
     target_metadata: dict,
     forecast_inputs: pd.DataFrame,
-    feature_read_wallclock_time: datetime,
-    target_read_wallclock_time: datetime,
+    feature_read_at: datetime,
+    target_write_completed_at: datetime,
 ) -> dict:
-    """Build JSON-serializable metadata for the persistent training-run row."""
+    """Build metadata describing the Python-engine read and its data hashes."""
     created_at = datetime.now(timezone.utc)
     run_id = created_at.strftime("%Y%m%dT%H%M%S%fZ")
+
+    feature_hash = dataframe_fingerprint(
+        targeted,
+        columns=feature_columns,
+    )
+    target_hash = dataframe_fingerprint(
+        targeted,
+        columns=["target_timestamp", *TARGET_MAPPING.keys()],
+    )
 
     return {
         "run_id": run_id,
@@ -185,11 +180,15 @@ def _prepare_run_metadata(
         "feature_group_name": FEATURE_GROUP_NAME,
         "feature_group_version": FEATURE_GROUP_VERSION,
         "feature_time_travel_format": "DELTA",
-        "feature_read_wallclock_time": utc_iso(feature_read_wallclock_time),
+        "feature_read_mode": "latest_python_engine_state",
+        "feature_read_at": utc_iso(feature_read_at),
+        "feature_data_hash": feature_hash,
         "target_group_name": TARGET_GROUP_NAME,
         "target_group_version": TARGET_GROUP_VERSION,
         "target_time_travel_format": "DELTA",
-        "target_read_wallclock_time": utc_iso(target_read_wallclock_time),
+        "target_read_mode": "latest_python_engine_state_after_upsert",
+        "target_write_completed_at": utc_iso(target_write_completed_at),
+        "target_data_hash": target_hash,
         "source_rows": int(len(targeted)),
         "feature_timestamp_start": targeted["timestamp"].min().isoformat(),
         "feature_timestamp_end": targeted["timestamp"].max().isoformat(),
@@ -227,17 +226,17 @@ def _prepare_run_metadata(
 
 
 def run_preparation() -> str:
-    """Generate labels, persist them and register an immutable run reference.
+    """Prepare targets and record an integrity-checked latest-state training run.
 
-    The production path performs no local file reads or writes. Hopsworks
-    stores the target labels and the training-run metadata. Later stages read
-    both Feature Groups from the Delta snapshots referenced by that run.
+    The production path does not read or write local files. Because the Python
+    engine cannot perform the wall-clock time-travel query in this environment,
+    the run stores content fingerprints. Later reads use the latest state but
+    fail if any data inside the run's timestamp range has changed.
     """
-    fs, raw_features, feature_read_wallclock_time = read_processed_features()
+    fs, raw_features, feature_read_at = read_processed_features()
     targeted = prepare_target_snapshot(raw_features)
 
     latest_observation_timestamp = targeted["timestamp"].max()
-
     excluded_columns = {
         "city",
         "timestamp",
@@ -251,9 +250,6 @@ def run_preparation() -> str:
     if not feature_columns:
         raise ValueError("No numeric model input features were found.")
 
-    # The latest 24 source rows do not have observed labels yet. We record the
-    # expected forecast interval in run metadata, but models read their live
-    # forecast inputs directly from karachi_city_features later.
     forecast_mask = (
         targeted["target_timestamp"] > latest_observation_timestamp
     )
@@ -264,29 +260,25 @@ def run_preparation() -> str:
             f"{len(forecast_inputs)}. Check the hourly feature timeline."
         )
 
-    target_read_wallclock_time = persist_targets_to_feature_store(
-        fs,
-        targeted,
-    )
+    target_write_completed_at = persist_targets_to_feature_store(fs, targeted)
 
-    # Build the exact target-specific splits in memory so the eligibility and
-    # boundaries stored with this run are the same ones reused by baseline and
-    # later model-training jobs.
-    datasets, target_metadata = build_training_datasets(
+    # Build target-specific chronological splits and record readiness metadata.
+    # These split frames are used in this process only; Hopsworks remains the
+    # persistent source of features and labels.
+    _, target_metadata = build_training_datasets(
         joined_data=targeted,
         feature_columns=feature_columns,
         latest_observation_timestamp=latest_observation_timestamp,
         horizon_hours=HORIZON_HOURS,
     )
-    del datasets  # The durable records are in Hopsworks; no local split files.
 
     run_record = _prepare_run_metadata(
         targeted=targeted,
         feature_columns=feature_columns,
         target_metadata=target_metadata,
         forecast_inputs=forecast_inputs,
-        feature_read_wallclock_time=feature_read_wallclock_time,
-        target_read_wallclock_time=target_read_wallclock_time,
+        feature_read_at=feature_read_at,
+        target_write_completed_at=target_write_completed_at,
     )
     persist_training_run(fs, run_record)
 
@@ -297,6 +289,8 @@ def run_preparation() -> str:
         len(targeted),
         len(forecast_inputs),
     )
+    logger.info("Feature data fingerprint: %s", run_record["feature_data_hash"])
+    logger.info("Target data fingerprint: %s", run_record["target_data_hash"])
 
     for target_name, info in target_metadata.items():
         logger.info(
@@ -315,8 +309,8 @@ def run_preparation() -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "Prepare AgentWeather training labels and persist an immutable "
-            "Hopsworks training-run reference."
+            "Prepare AgentWeather training labels and persist an integrity-checked "
+            "Hopsworks training-run record."
         )
     )
     parser.parse_args()

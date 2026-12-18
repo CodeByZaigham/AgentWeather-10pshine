@@ -25,5 +25,3 @@ def get_feature_store():
     feature_store = project.get_feature_store()
 
     return feature_store
-
-print(get_feature_store())

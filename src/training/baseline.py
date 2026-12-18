@@ -1,4 +1,4 @@
-"""Evaluate the 24-hour persistence baseline using Hopsworks as the source."""
+"""Evaluate the 24-hour persistence baseline using Hopsworks latest-state reads."""
 
 from __future__ import annotations
 
@@ -9,10 +9,7 @@ from datetime import datetime, timezone
 import numpy as np
 import pandas as pd
 
-from src.training.metrics import (
-    circular_direction_metrics,
-    regression_metrics,
-)
+from src.training.metrics import circular_direction_metrics, regression_metrics
 from src.training.training_data import (
     SINGLE_TARGETS,
     SPLIT_NAMES,
@@ -49,15 +46,13 @@ def _empty_metric_record() -> dict:
     }
 
 
-def _evaluate_scalar_target(
-    dataset: pd.DataFrame,
-) -> dict:
+def _evaluate_scalar_target(dataset: pd.DataFrame) -> dict:
     """Evaluate current observation as the naive prediction for t+24h."""
-    if not {"target_value", "baseline_value"}.issubset(dataset.columns):
+    required = {"target_value", "baseline_value"}
+    if not required.issubset(dataset.columns):
         raise ValueError(
-            "Scalar target split must contain target_value and baseline_value."
+            f"Scalar target split must contain: {sorted(required)}"
         )
-
     metrics = regression_metrics(
         dataset["target_value"],
         dataset["baseline_value"],
@@ -67,15 +62,10 @@ def _evaluate_scalar_target(
     return record
 
 
-def _evaluate_wind_direction(
-    dataset: pd.DataFrame,
-) -> dict:
+def _evaluate_wind_direction(dataset: pd.DataFrame) -> dict:
     """Evaluate paired wind components using circular angular error."""
     required = {
-        "target_sin",
-        "target_cos",
-        "baseline_sin",
-        "baseline_cos",
+        "target_sin", "target_cos", "baseline_sin", "baseline_cos"
     }
     missing = required - set(dataset.columns)
     if missing:
@@ -91,24 +81,22 @@ def _evaluate_wind_direction(
     )
     record = _empty_metric_record()
     record.update(metrics)
-
-    # For wind direction the generic RMSE/MAE columns represent angular error
-    # in degrees. R² is not defined for the circular direction as a whole.
     record["rmse"] = metrics["circular_rmse_degrees"]
     record["mae"] = metrics["circular_mae_degrees"]
     record["r2"] = np.nan
     return record
 
 
-def run_baseline_evaluation(
-    run_id: str | None = None,
-) -> pd.DataFrame:
-    """Rebuild splits from Hopsworks snapshots, evaluate and persist metrics."""
+def run_baseline_evaluation(run_id: str | None = None) -> pd.DataFrame:
+    """Rebuild splits from Hopsworks, verify their fingerprints, then evaluate."""
     fs = get_feature_store()
     run_record = load_training_run(fs, run_id=run_id)
     selected_run_id = str(run_record["run_id"])
 
-    logger.info("Evaluating persistence baseline for training run %s", selected_run_id)
+    logger.info(
+        "Evaluating persistence baseline for training run %s",
+        selected_run_id,
+    )
     joined_data, feature_columns = load_training_frame(
         fs,
         run_record,
@@ -117,8 +105,7 @@ def run_baseline_evaluation(
     )
 
     latest_observation_timestamp = pd.to_datetime(
-        run_record["feature_timestamp_end"],
-        utc=True,
+        run_record["feature_timestamp_end"], utc=True
     )
     datasets, rebuilt_metadata = build_training_datasets(
         joined_data=joined_data,
@@ -129,15 +116,14 @@ def run_baseline_evaluation(
 
     saved_metadata = run_record.get("target_metadata", {})
     if saved_metadata:
-        # The persisted run metadata and reconstructed splits must describe the
-        # same snapshot. A mismatch signals an inconsistent or changed source.
         for target_name, current in rebuilt_metadata.items():
             saved = saved_metadata.get(target_name)
-            if saved and int(saved.get("labeled_rows", -1)) != int(current["labeled_rows"]):
+            if saved and int(saved.get("labeled_rows", -1)) != int(
+                current["labeled_rows"]
+            ):
                 raise ValueError(
                     f"Target row count for '{target_name}' differs from the "
-                    "persisted training-run metadata. Check the Delta snapshot "
-                    "references and target Feature Group."
+                    "persisted training-run metadata. Re-run data preparation."
                 )
 
     evaluated_at = datetime.now(timezone.utc)
@@ -147,9 +133,7 @@ def run_baseline_evaluation(
         target_splits = datasets[target_name]
         target_info = rebuilt_metadata[target_name]
         for split_name in SPLIT_NAMES:
-            metric_values = _evaluate_scalar_target(
-                target_splits[split_name]
-            )
+            metric_values = _evaluate_scalar_target(target_splits[split_name])
             records.append(
                 {
                     "run_id": selected_run_id,
@@ -187,24 +171,15 @@ def run_baseline_evaluation(
     persist_baseline_metrics(fs, results)
 
     display_columns = [
-        "target",
-        "split",
-        "n_samples",
-        "rmse",
-        "mae",
-        "r2",
-        "circular_mae_degrees",
-        "circular_rmse_degrees",
+        "target", "split", "n_samples", "rmse", "mae", "r2",
+        "circular_mae_degrees", "circular_rmse_degrees",
         "eligible_for_model_training",
     ]
+    logger.info("\n%s", results[display_columns].to_string(index=False))
     logger.info(
-        "\n%s",
-        results[display_columns].to_string(index=False),
-    )
-    logger.info(
-        "Baseline metrics for run %s have been saved to Hopsworks Feature Group "
-        "'karachi_baseline_metrics'.",
+        "Baseline metrics for run %s saved to '%s'.",
         selected_run_id,
+        "karachi_baseline_metrics",
     )
     return results
 
@@ -213,7 +188,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
             "Evaluate AgentWeather's 24-hour persistence baseline using "
-            "Hopsworks Delta Feature Store snapshots."
+            "Hopsworks Python-engine latest-state reads."
         )
     )
     parser.add_argument(
