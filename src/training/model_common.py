@@ -228,4 +228,108 @@ def primary_validation_score(target: str, metrics: dict) -> float:
     return float(score)
 
 
+def select_usable_features(
+    train_df: pd.DataFrame,
+    feature_columns: list[str],
+) -> list[str]:
+    """Drop columns entirely missing in this target's training split only."""
+    usable: list[str] = []
+    for column in feature_columns:
+        values = pd.to_numeric(train_df[column], errors="coerce").replace(
+            [np.inf, -np.inf], np.nan
+        )
+        if values.notna().any():
+            usable.append(column)
+    if not usable:
+        raise ValueError("No model features contain finite training values.")
+    return usable
 
+
+def feature_matrix(df: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
+    values = df[columns].copy()
+    for column in columns:
+        values[column] = pd.to_numeric(values[column], errors="coerce")
+    return values.replace([np.inf, -np.inf], np.nan)
+
+
+
+MIN_COMPARABLE_VALIDATION_ROWS = 100
+
+
+def get_comparable_split(target: str, split_df: pd.DataFrame) -> pd.DataFrame:
+    """Return rows on which both the model and persistence baseline can be scored.
+
+    Models may train on every valid target label. Validation/test model scores,
+    however, must use the same rows as the persistence baseline or promotion
+    comparisons would be statistically unfair when the current observation is
+    missing.
+    """
+    frame = split_df.copy()
+    if target == "wind_direction":
+        required = [
+            "target_sin", "target_cos", "baseline_sin", "baseline_cos"
+        ]
+        missing = set(required) - set(frame.columns)
+        if missing:
+            raise ValueError(
+                f"Wind-direction comparison is missing columns: {sorted(missing)}"
+            )
+        values = frame[required].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float)
+        finite = np.isfinite(values).all(axis=1)
+        actual_norm = np.hypot(values[:, 0], values[:, 1])
+        baseline_norm = np.hypot(values[:, 2], values[:, 3])
+        mask = finite & (actual_norm > 1e-8) & (baseline_norm > 1e-8)
+    else:
+        required = ["target_value", "baseline_value"]
+        missing = set(required) - set(frame.columns)
+        if missing:
+            raise ValueError(
+                f"Target '{target}' comparison is missing columns: {sorted(missing)}"
+            )
+        values = frame[required].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float)
+        mask = np.isfinite(values).all(axis=1)
+    return frame.loc[mask].reset_index(drop=True)
+
+
+def validate_prediction_array(
+    target: str,
+    predictions,
+    expected_rows: int,
+    *,
+    model_label: str = "model",
+) -> np.ndarray:
+    """Reject invalid predictions so every model is scored on identical rows."""
+    values = np.asarray(predictions, dtype=float)
+    expected_columns = 2 if target == "wind_direction" else 1
+    if values.ndim == 1 and expected_columns == 1:
+        values = values.reshape(-1, 1)
+    if values.shape != (expected_rows, expected_columns):
+        raise ValueError(
+            f"{model_label} returned shape {values.shape} for target '{target}'; "
+            f"expected ({expected_rows}, {expected_columns})."
+        )
+    if not np.isfinite(values).all():
+        raise ValueError(
+            f"{model_label} produced non-finite predictions for '{target}'."
+        )
+    if target == "wind_direction":
+        norms = np.hypot(values[:, 0], values[:, 1])
+        if np.any(norms <= 1e-8):
+            raise ValueError(
+                f"{model_label} produced zero-length wind vectors; direction is undefined."
+            )
+    return values
+
+def get_actual_values(target: str, split_df: pd.DataFrame) -> np.ndarray:
+    if target == "wind_direction":
+        return split_df[["target_sin", "target_cos"]].to_numpy(dtype=float)
+    return pd.to_numeric(
+        split_df["target_value"], errors="coerce"
+    ).to_numpy(dtype=float).reshape(-1, 1)
+
+
+def source_columns_for_target(target: str) -> list[str]:
+    if target == "wind_direction":
+        return ["wind_sine", "wind_cosine"]
+    target_column = SINGLE_TARGETS[target]
+    return [TARGET_MAPPING[target_column]]
