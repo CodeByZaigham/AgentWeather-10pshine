@@ -126,3 +126,106 @@ def load_training_context(run_id: str | None = None) -> TrainingContext:
     )
 
 
+def get_target_names() -> list[str]:
+    return [*SINGLE_TARGETS.keys(), "wind_direction"]
+
+
+def target_is_eligible(context: TrainingContext, target: str) -> bool:
+    info = context.target_metadata.get(target, {})
+    return bool(info.get("eligible_for_model_training", False))
+
+
+def get_target_splits(
+    context: TrainingContext,
+    target: str,
+) -> dict[str, pd.DataFrame]:
+    if target not in context.datasets:
+        raise KeyError(f"Unknown AgentWeather target: {target}")
+    if not target_is_eligible(context, target):
+        info = context.target_metadata.get(target, {})
+        raise ValueError(
+            f"Target '{target}' is not eligible for model training: "
+            f"{info.get('eligibility_reason') or 'sample-count gate not met'}"
+        )
+    splits = context.datasets[target]
+    for split_name in ("train", "validation", "test"):
+        if splits[split_name].empty:
+            raise ValueError(f"Target '{target}' has an empty {split_name} split.")
+    return splits
+
+
+def get_baseline_validation_score(
+    context: TrainingContext,
+    target: str,
+) -> tuple[float, dict]:
+    rows = context.baseline_metrics.loc[
+        context.baseline_metrics["target"].astype(str) == target
+    ]
+    if rows.empty:
+        raise RuntimeError(
+            f"No persistence validation baseline exists for target '{target}'."
+        )
+    row = rows.iloc[-1]
+    score = pd.to_numeric(pd.Series([row.get("rmse")]), errors="coerce").iloc[0]
+    if not np.isfinite(score):
+        raise ValueError(
+            f"Persistence validation RMSE for '{target}' is not finite; "
+            "model promotion cannot be evaluated."
+        )
+    return float(score), row.to_dict()
+
+
+def target_arrays(
+    target: str,
+    split_df: pd.DataFrame,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return actual labels and predictions in the target's native output space."""
+    if target == "wind_direction":
+        y = split_df[["target_sin", "target_cos"]].to_numpy(dtype=float)
+        return y, y
+    y = pd.to_numeric(split_df["target_value"], errors="coerce").to_numpy(dtype=float)
+    return y.reshape(-1, 1), y.reshape(-1, 1)
+
+
+def evaluate_predictions(
+    target: str,
+    actual,
+    predicted,
+) -> dict[str, float | int | None]:
+    """Calculate consistent scalar or circular target metrics."""
+    if target == "wind_direction":
+        values = np.asarray(actual, dtype=float)
+        forecasts = np.asarray(predicted, dtype=float)
+        result = circular_direction_metrics(
+            true_sin=values[:, 0],
+            true_cos=values[:, 1],
+            predicted_sin=forecasts[:, 0],
+            predicted_cos=forecasts[:, 1],
+        )
+        return {
+            **result,
+            # Use circular errors as the primary RMSE/MAE fields so reporting
+            # and promotion always compare the same units (degrees).
+            "rmse": result["circular_rmse_degrees"],
+            "mae": result["circular_mae_degrees"],
+            "r2": None,
+        }
+
+    result = regression_metrics(
+        np.asarray(actual).reshape(-1),
+        np.asarray(predicted).reshape(-1),
+    )
+    return result
+
+
+def primary_validation_score(target: str, metrics: dict) -> float:
+    key = "circular_rmse_degrees" if target == "wind_direction" else "rmse"
+    score = metrics.get(key)
+    if score is None or not np.isfinite(float(score)):
+        raise ValueError(
+            f"Validation primary score '{key}' for '{target}' is not finite."
+        )
+    return float(score)
+
+
+
