@@ -188,3 +188,112 @@ def build_sequence_matrix(
     return np.stack(sequences).astype(np.float32), rows.iloc[kept_positions].reset_index(drop=True)
 
 
+def _predict_lstm_artifact(
+    artifact_dir: Path,
+    metadata: dict,
+    context,
+    target: str,
+    split_df: pd.DataFrame,
+) -> np.ndarray:
+    preprocess = joblib.load(artifact_dir / "preprocessing.joblib")
+    feature_columns = list(preprocess["feature_columns"])
+    lookback = int(preprocess["lookback_hours"])
+    sequences, kept_rows = build_sequence_matrix(
+        context.joined_data,
+        split_df,
+        feature_columns,
+        lookback_hours=lookback,
+    )
+    if len(kept_rows) != len(split_df):
+        raise ValueError(
+            f"LSTM could build sequences for {len(kept_rows)} of {len(split_df)} rows."
+        )
+
+    n_samples, steps, feature_count = sequences.shape
+    flattened = sequences.reshape(-1, feature_count)
+    transformed = preprocess["scaler"].transform(
+        preprocess["imputer"].transform(flattened)
+    )
+    transformed = transformed.reshape(n_samples, steps, feature_count).astype(np.float32)
+
+    architecture = metadata["architecture"]
+    model = LSTMForecastNet(
+        input_size=int(architecture["input_size"]),
+        hidden_size=int(architecture["hidden_size"]),
+        num_layers=int(architecture["num_layers"]),
+        output_size=int(architecture["output_size"]),
+        dropout=float(architecture["dropout"]),
+    )
+    state = torch.load(
+        artifact_dir / "model_state.pt",
+        map_location="cpu",
+        weights_only=True,
+    )
+    model.load_state_dict(state)
+    model.eval()
+
+    with torch.no_grad():
+        tensor = torch.from_numpy(transformed)
+        output = model(tensor).cpu().numpy()
+    output = preprocess["target_scaler"].inverse_transform(output)
+    return output.astype(float)
+
+
+def predict_registered_artifact(
+    artifact_dir: str | Path,
+    context,
+    target: str,
+    split_name: str,
+    split_df: pd.DataFrame | None = None,
+) -> tuple[np.ndarray, dict]:
+    """Predict on a named split or an explicitly supplied filtered split.
+
+    `split_df` is used when evaluating on the exact common sample set shared
+    with the persistence baseline.
+    """
+    directory = Path(artifact_dir)
+    with (directory / "metadata.json").open("r", encoding="utf-8") as handle:
+        metadata = json.load(handle)
+
+    if split_df is None:
+        split_df = context.datasets[target][split_name]
+    artifact_type = metadata["artifact_type"]
+
+    if artifact_type == "sklearn":
+        model = joblib.load(directory / "model.joblib")
+        columns = metadata["feature_columns"]
+        from src.training.model_common import feature_matrix
+
+        predictions = np.asarray(model.predict(feature_matrix(split_df, columns)))
+        if predictions.ndim == 1:
+            predictions = predictions.reshape(-1, 1)
+        return predictions.astype(float), metadata
+
+    if artifact_type == "sarimax":
+        bundle = joblib.load(directory / "model.joblib")
+        source_columns = bundle["source_columns"]
+        series_list = [
+            build_hourly_source_series(context.joined_data, column)
+            for column in source_columns
+        ]
+        predictions = rolling_sarimax_predictions(
+            results=bundle["results"],
+            source_columns=source_columns,
+            series_list=series_list,
+            training_end_timestamp=bundle["training_end_timestamp"],
+            split_df=split_df,
+            horizon_hours=int(metadata["horizon_hours"]),
+        )
+        return predictions.astype(float), metadata
+
+    if artifact_type == "pytorch_lstm":
+        predictions = _predict_lstm_artifact(
+            directory,
+            metadata,
+            context,
+            target,
+            split_df,
+        )
+        return predictions.astype(float), metadata
+
+    raise ValueError(f"Unsupported registered model artifact type: {artifact_type}")
