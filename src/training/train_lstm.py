@@ -74,3 +74,200 @@ def _predict_network(model, sequences, target_scaler, batch_size=512):
     return target_scaler.inverse_transform(scaled).astype(float)
 
 
+def train_target(context: TrainingContext, target: str) -> dict:
+    """Train an LSTM to map 24 hourly feature rows to the t+24 target."""
+    torch.manual_seed(RANDOM_SEED)
+    np.random.seed(RANDOM_SEED)
+    torch.set_num_threads(max(1, min(4, torch.get_num_threads())))
+
+    splits = get_target_splits(context, target)
+    train_df = splits["train"]
+    validation_df = get_comparable_split(target, splits["validation"])
+    if len(validation_df) < MIN_COMPARABLE_VALIDATION_ROWS:
+        raise ValueError(
+            f"Only {len(validation_df)} comparable validation rows are available for "
+            f"{target}; at least {MIN_COMPARABLE_VALIDATION_ROWS} are required "
+            "to compare fairly with the persistence baseline."
+        )
+
+    # Build training sequences first so fully-missing training features can be
+    # removed before the imputers/scalers are fitted.
+    initial_columns = list(context.feature_columns)
+    raw_train, train_rows = _make_sequences(context, train_df, initial_columns)
+    finite_features = np.isfinite(raw_train).any(axis=(0, 1))
+    feature_columns = [
+        column for column, keep in zip(initial_columns, finite_features) if keep
+    ]
+    if not feature_columns:
+        raise ValueError("No LSTM input feature has a finite training observation.")
+
+    if len(feature_columns) != len(initial_columns):
+        raw_train, train_rows = _make_sequences(context, train_df, feature_columns)
+
+    raw_validation, validation_rows = _make_sequences(
+        context,
+        validation_df,
+        feature_columns,
+    )
+
+    n_train, steps, feature_count = raw_train.shape
+    imputer = SimpleImputer(strategy="median")
+    scaler = StandardScaler()
+    train_flat = raw_train.reshape(-1, feature_count)
+    train_imputed = imputer.fit_transform(train_flat)
+    train_scaled = scaler.fit_transform(train_imputed).reshape(
+        n_train, steps, feature_count
+    ).astype(np.float32)
+    validation_scaled = _transform_sequences(raw_validation, imputer, scaler)
+
+    y_train = get_actual_values(target, train_rows)
+    y_validation = get_actual_values(target, validation_rows)
+    target_scaler = StandardScaler()
+    y_train_scaled = target_scaler.fit_transform(y_train).astype(np.float32)
+    y_validation_scaled = target_scaler.transform(y_validation).astype(np.float32)
+
+    output_size = int(y_train.shape[1])
+    model = LSTMForecastNet(
+        input_size=feature_count,
+        hidden_size=HIDDEN_SIZE,
+        num_layers=NUM_LAYERS,
+        output_size=output_size,
+        dropout=DROPOUT,
+    )
+    optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE)
+    loss_function = nn.MSELoss()
+
+    train_dataset = TensorDataset(
+        torch.from_numpy(train_scaled),
+        torch.from_numpy(y_train_scaled),
+    )
+    loader = DataLoader(
+        train_dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=True,
+        drop_last=False,
+    )
+    validation_x_tensor = torch.from_numpy(validation_scaled)
+    validation_y_tensor = torch.from_numpy(y_validation_scaled)
+
+    best_state = copy.deepcopy(model.state_dict())
+    best_validation_loss = float("inf")
+    epochs_without_improvement = 0
+    completed_epochs = 0
+
+    for epoch in range(1, EPOCHS + 1):
+        model.train()
+        for batch_x, batch_y in loader:
+            optimizer.zero_grad(set_to_none=True)
+            predictions = model(batch_x)
+            loss = loss_function(predictions, batch_y)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+
+        model.eval()
+        with torch.no_grad():
+            validation_loss = float(
+                loss_function(model(validation_x_tensor), validation_y_tensor).item()
+            )
+
+        completed_epochs = epoch
+        if validation_loss < best_validation_loss - 1e-6:
+            best_validation_loss = validation_loss
+            best_state = copy.deepcopy(model.state_dict())
+            epochs_without_improvement = 0
+        else:
+            epochs_without_improvement += 1
+
+        logger.info(
+            "LSTM | %s | epoch %s/%s | validation_loss=%.6f",
+            target,
+            epoch,
+            EPOCHS,
+            validation_loss,
+        )
+        if epochs_without_improvement >= PATIENCE:
+            logger.info("LSTM early stopping triggered for %s.", target)
+            break
+
+    model.load_state_dict(best_state)
+    train_predictions = _predict_network(model, train_scaled, target_scaler)
+    validation_predictions = _predict_network(
+        model,
+        validation_scaled,
+        target_scaler,
+    )
+
+    validation_predictions = validate_prediction_array(
+        target, validation_predictions, len(validation_df), model_label="LSTM"
+    )
+
+    train_metrics = evaluate_predictions(target, y_train, train_predictions)
+    validation_metrics = evaluate_predictions(
+        target,
+        y_validation,
+        validation_predictions,
+    )
+    score = primary_validation_score(target, validation_metrics)
+
+    preprocessing = {
+        "imputer": imputer,
+        "scaler": scaler,
+        "target_scaler": target_scaler,
+        "feature_columns": feature_columns,
+        "lookback_hours": LOOKBACK_HOURS,
+    }
+    architecture = {
+        "input_size": feature_count,
+        "hidden_size": HIDDEN_SIZE,
+        "num_layers": NUM_LAYERS,
+        "output_size": output_size,
+        "dropout": DROPOUT,
+    }
+    state_dict = {
+        key: value.detach().cpu().clone()
+        for key, value in model.state_dict().items()
+    }
+
+    def predict_split(split_df):
+        raw, kept = _make_sequences(context, split_df, feature_columns)
+        if len(kept) != len(split_df):
+            raise ValueError("LSTM prediction split has rows without complete windows.")
+        scaled = _transform_sequences(raw, imputer, scaler)
+        return _predict_network(model, scaled, target_scaler)
+
+    logger.info(
+        "LSTM | %s | validation primary score: %.5f | epochs=%s",
+        target,
+        score,
+        completed_epochs,
+    )
+    return {
+        "target": target,
+        "algorithm": "lstm",
+        "model_family": "deep_learning",
+        "artifact_type": "pytorch_lstm",
+        "model": model,
+        "state_dict": state_dict,
+        "preprocessing": preprocessing,
+        "architecture": architecture,
+        "feature_columns": feature_columns,
+        "train_metrics": train_metrics,
+        "validation_metrics": validation_metrics,
+        "validation_primary_score": score,
+        "validation_predictions": validation_predictions,
+        "validation_actual": y_validation,
+        "train_n_samples": int(len(train_rows)),
+        "validation_n_samples": int(len(validation_rows)),
+        "model_parameters": {
+            **architecture,
+            "lookback_hours": LOOKBACK_HOURS,
+            "epochs_requested": EPOCHS,
+            "epochs_completed": completed_epochs,
+            "batch_size": BATCH_SIZE,
+            "learning_rate": LEARNING_RATE,
+            "early_stopping_patience": PATIENCE,
+            "best_validation_loss": best_validation_loss,
+        },
+        "predict_split": predict_split,
+    }
