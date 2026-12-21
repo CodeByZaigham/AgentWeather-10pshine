@@ -101,4 +101,79 @@ def _write_candidate_artifacts(candidate: dict, run_id: str, baseline_score: flo
     return metadata
 
 
+def register_candidate_model(
+    model_registry,
+    candidate: dict,
+    *,
+    run_id: str,
+    baseline_score: float,
+) -> tuple[str, int]:
+    """Upload a trained candidate to Hopsworks as an immutable model version.
+
+    Temporary local files are only an SDK upload staging area. The durable
+    artifact is stored by Hopsworks Model Registry after save() completes.
+    """
+    name = model_registry_name(candidate["target"])
+    metrics = _finite_metrics(candidate, baseline_score)
+    description = (
+        f"AgentWeather {candidate['target']} 24-hour forecast candidate; "
+        f"algorithm={candidate['algorithm']}; training_run={run_id}. "
+        "Validation metrics use a chronological split with a 24-hour embargo."
+    )
+
+    with tempfile.TemporaryDirectory(prefix="agentweather_model_upload_") as temporary_dir:
+        model_dir = Path(temporary_dir)
+        _write_candidate_artifacts(candidate, run_id, baseline_score, model_dir)
+        model_handle = model_registry.python.create_model(
+            name=name,
+            metrics=metrics,
+            description=description,
+        )
+        saved_model = model_handle.save(str(model_dir))
+
+    version = getattr(saved_model, "version", None)
+    if version is None:
+        version = getattr(model_handle, "version", None)
+    if version is None:
+        versions = model_registry.get_models(name)
+        if not versions:
+            raise RuntimeError(
+                f"Model Registry save returned no version for '{name}'."
+            )
+        version = max(int(item.version) for item in versions)
+
+    logger.info(
+        "Registered %s candidate for %s as Model Registry version %s.",
+        candidate["algorithm"],
+        candidate["target"],
+        version,
+    )
+    return name, int(version)
+
+
+def get_or_create_champion_group(fs):
+    return get_or_create_delta_feature_group(
+        fs,
+        name=CHAMPION_GROUP_NAME,
+        version=CHAMPION_GROUP_VERSION,
+        description=(
+            "Active AgentWeather model champion per forecast target, selected "
+            "only after beating persistence and the previous champion on the "
+            "same current validation dataset."
+        ),
+        primary_key=["target"],
+        event_time="promoted_at",
+    )
+
+
+def read_champion_record(fs, target: str) -> dict | None:
+    group = get_or_create_champion_group(fs)
+    records = group.read()
+    if records is None or records.empty:
+        return None
+    matches = records.loc[records["target"].astype(str) == str(target)]
+    if matches.empty:
+        return None
+    return matches.sort_values("promoted_at").iloc[-1].to_dict()
+
 
