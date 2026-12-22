@@ -177,3 +177,92 @@ def read_champion_record(fs, target: str) -> dict | None:
     return matches.sort_values("promoted_at").iloc[-1].to_dict()
 
 
+def load_registered_artifact(model_registry, name: str, version: int) -> tuple[str, dict]:
+    model = model_registry.get_model(name=name, version=int(version))
+    if model is None:
+        raise RuntimeError(f"Registered model '{name}' version {version} was not found.")
+    path = model.download()
+    directory = Path(path)
+    metadata_path = directory / "metadata.json"
+    if not metadata_path.exists():
+        raise FileNotFoundError(
+            f"Model artifact metadata was not found under downloaded path: {directory}"
+        )
+    with metadata_path.open("r", encoding="utf-8") as handle:
+        metadata = json.load(handle)
+    return str(directory), metadata
+
+
+def promote_model_champion(
+    fs,
+    *,
+    target: str,
+    registry_name: str,
+    registry_version: int,
+    algorithm: str,
+    model_family: str,
+    run_id: str,
+    validation_score: float,
+    baseline_score: float,
+    validation_metrics: dict,
+) -> None:
+    """Upsert the active model pointer after selection has passed validation."""
+    group = get_or_create_champion_group(fs)
+    now = datetime.now(timezone.utc)
+    row = {
+        "target": str(target),
+        "model_registry_name": str(registry_name),
+        "model_registry_version": int(registry_version),
+        "algorithm": str(algorithm),
+        "model_family": str(model_family),
+        "training_run_id": str(run_id),
+        "validation_primary_score": float(validation_score),
+        "baseline_validation_primary_score": float(baseline_score),
+        "validation_metrics_json": json.dumps(validation_metrics, default=str),
+        "promoted_at": now.replace(tzinfo=None),
+        "promotion_rule": "validation_score_beats_persistence_and_previous_champion",
+    }
+    group.insert(
+        pd.DataFrame([row]),
+        overwrite=False,
+        operation="upsert",
+        write_options={"wait_for_job": True},
+    )
+    logger.info(
+        "Promoted %s v%s as the active %s model.",
+        registry_name,
+        registry_version,
+        target,
+    )
+
+
+def persist_model_evaluations(fs, records: list[dict]) -> None:
+    if not records:
+        return
+    group = get_or_create_delta_feature_group(
+        fs,
+        name=EVALUATION_GROUP_NAME,
+        version=EVALUATION_GROUP_VERSION,
+        description=(
+            "AgentWeather candidate-model train/validation metrics, persistence "
+            "comparisons, registry versions, promotion decisions and final test metrics."
+        ),
+        primary_key=["run_id", "target", "algorithm"],
+        event_time="evaluated_at",
+    )
+    frame = pd.DataFrame(records)
+    frame["evaluated_at"] = pd.to_datetime(frame["evaluated_at"], utc=True).dt.tz_localize(None)
+    int_columns = ["train_n_samples", "validation_n_samples", "test_n_samples", "model_registry_version", "promoted"]
+    for column in int_columns:
+        if column in frame.columns:
+            frame[column] = pd.to_numeric(frame[column], errors="coerce").fillna(0).astype("int64")
+    for column in frame.columns:
+        if column.endswith(("_rmse", "_mae", "_r2", "_score", "_degrees")):
+            frame[column] = pd.to_numeric(frame[column], errors="coerce").astype(float)
+    group.insert(
+        frame,
+        overwrite=False,
+        operation="upsert",
+        write_options={"wait_for_job": True},
+    )
+    logger.info("Persisted %s model evaluation records to %s.", len(frame), EVALUATION_GROUP_NAME)
