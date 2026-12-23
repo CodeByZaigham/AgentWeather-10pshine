@@ -55,3 +55,95 @@ flowchart TD
     A --> B --> C --> D --> E --> F --> G --> H
     H -.-> I
 ```
+
+## Known Infrastructure Issue: HopsFS / DataNode Connectivity Failure
+
+**Status:** Under investigation  
+**Affected services:** Hopsworks Feature Store, HopsFS and Delta Lake writes  
+**Affected Feature Groups:** `raw_weather_observations`, `raw_aqi_observations`  
+**First observed:** December 2026
+
+### Problem
+
+The hourly ingestion pipeline successfully fetches weather data from Open-Meteo and AQI data from AQICN and authenticates with Hopsworks. However, writing the observations to Delta Feature Groups fails with:
+
+```text
+OSError: Generic HdfsObjectStore error
+Operation failed
+Connection to HopsFS failed after 3 attempts!
+context deadline exceeded
+```
+
+The failure occurs inside the Hopsworks Python Engine's Delta Lake write operation when attempting to access the HopsFS storage endpoint:
+
+```text
+hdfs://57.130.17.127:8020/apps/hive/warehouse/
+```
+
+The same issue occurs in both local WSL execution and GitHub Actions, despite no intentional changes to the ingestion implementation.
+
+### Diagnostic Tests and Results
+
+Connectivity tests were performed from the local WSL environment.
+
+| Service | Host | Port | Result |
+|---|---|---:|---|
+| Hopsworks API | `eu-west.cloud.hopsworks.ai` | 443 | SUCCESS |
+| Feature Store | `eu-west.cloud.hopsworks.ai` | 9083 | TIMEOUT |
+| Online Feature Store | `eu-west.cloud.hopsworks.ai` | 9085 | TIMEOUT |
+| HopsFS NameNode RPC | `57.130.17.127` | 8020 | SUCCESS |
+| DataNode data transfer | `57.130.17.127` | 50010 | TIMEOUT |
+| DataNode IPC | `57.130.17.127` | 50020 | TIMEOUT |
+| DataNode HTTPS | `57.130.17.127` | 50475 | TIMEOUT |
+
+Additional diagnostic results:
+
+| Component | Installed version |
+|---|---|
+| Hopsworks client | 5.2.5 |
+| HSFS | 5.2.5 |
+| Python | 3.14.4 |
+| NumPy | 2.4.6 |
+| PyArrow | 26.0.1 |
+| Delta Lake (`hops-deltalake`) | 1.4.0-post122 |
+
+`python -m pip check` reported no broken requirements.
+
+A temporary upgrade to Hopsworks client 5.3.1 produced a client/backend compatibility warning. The client was subsequently restored to 5.2.5, matching the Hopsworks backend, but the original storage connectivity failure persisted.
+
+### Suspected Root Cause
+
+The evidence points toward a HopsFS infrastructure or external storage connectivity outage, with DataNode accessibility being the primary suspected cause.
+
+The NameNode RPC endpoint is reachable, but the tested DataNode ports are not. Delta Lake writes require access to the underlying HopsFS storage, not merely successful authentication or NameNode TCP connectivity.
+
+**Important diagnostic limitation:** The DataNode ports were tested against the NameNode IP because the actual externally advertised DataNode addresses were not available. Therefore, a DataNode outage has not yet been independently confirmed. Hopsworks infrastructure support must verify the actual DataNode endpoints and their availability.
+
+### Impact
+
+- Hourly weather ingestion cannot persist observations to Hopsworks.
+- AQI ingestion cannot persist station observations.
+- GitHub Actions ingestion workflows fail or time out.
+- Local WSL ingestion encounters the same storage failure.
+- Downstream preprocessing and training pipelines cannot receive newly ingested observations.
+
+### Actions Taken
+
+1. Verified successful Open-Meteo and AQICN data retrieval.
+2. Confirmed successful Hopsworks authentication over HTTPS.
+3. Tested HopsFS NameNode and external Feature Store connectivity.
+4. Verified client/backend version alignment.
+5. Checked installed dependency versions and Python package consistency.
+6. Reproduced the failure from both local WSL and GitHub Actions.
+7. Avoided changing Feature Group schemas, Delta storage configuration and working ingestion logic.
+
+### Current Resolution
+
+The issue requires investigation by Hopsworks infrastructure support, particularly:
+
+- HopsFS NameNode and DataNode availability.
+- Externally advertised DataNode endpoints and port accessibility.
+- External Feature Store service access.
+- Delta Lake Python Engine connectivity to HopsFS storage.
+
+No application-code workaround or storage-format migration has been applied. The existing Delta Feature Groups and ingestion implementation are retained pending infrastructure resolution.
