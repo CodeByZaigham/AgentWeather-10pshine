@@ -442,7 +442,7 @@ def run_model_evaluation(
             promoted,
         )
 
-    # persist_model_evaluations(context.feature_store, evaluation_records)
+    persist_model_evaluations(context.feature_store, evaluation_records)
     logger.info(
         "Model training/evaluation finished for run %s. Persisted %s evaluation records.",
         context.run_id,

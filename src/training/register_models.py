@@ -168,6 +168,8 @@ def get_or_create_champion_group(fs):
 
 def read_champion_record(fs, target: str) -> dict | None:
     group = get_or_create_champion_group(fs)
+    if group.id is None:          # never saved, so no champion yet
+        return None
     records = group.read()
     if records is None or records.empty:
         return None
