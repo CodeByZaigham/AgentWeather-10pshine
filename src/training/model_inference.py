@@ -39,6 +39,42 @@ def build_hourly_source_series(
     return series.reindex(full_index)
 
 
+def _sarimax_model(endog, order, seasonal_order):
+    """Single place that defines the SARIMAX specification (fit and rebuild)."""
+    from statsmodels.tsa.statespace.sarimax import SARIMAX
+
+    return SARIMAX(
+        endog=endog,
+        order=tuple(order),
+        seasonal_order=tuple(seasonal_order),
+        trend="c",
+        enforce_stationarity=False,
+        enforce_invertibility=False,
+        simple_differencing=False,
+    )
+
+
+def rebuild_sarimax_result(
+    joined_data: pd.DataFrame,
+    source_column: str,
+    training_end_timestamp,
+    params,
+    order,
+    seasonal_order,
+):
+    """Recreate a fitted SARIMAX result from stored parameters only.
+
+    The registry artifact keeps just the fitted parameters (about 1 KB) instead
+    of the full statsmodels results object (hundreds of MB). The Kalman filter
+    state is recomputed from the Feature Store series with those parameters.
+    """
+    series = build_hourly_source_series(joined_data, source_column)
+    training_end = _naive_utc_timestamp(training_end_timestamp)
+    endog = series.loc[:training_end]
+    endog = endog.loc[endog.first_valid_index():]
+    return _sarimax_model(endog, order, seasonal_order).smooth(np.asarray(params, dtype=float))
+
+
 def fit_sarimax_component(
     joined_data: pd.DataFrame,
     source_column: str,
@@ -49,8 +85,6 @@ def fit_sarimax_component(
     maxiter: int = 50,
 ):
     """Fit a SARIMAX component only on observations available by train cutoff."""
-    from statsmodels.tsa.statespace.sarimax import SARIMAX
-
     series = build_hourly_source_series(joined_data, source_column)
     training_end = _naive_utc_timestamp(training_end_timestamp)
     endog = series.loc[:training_end]
@@ -67,15 +101,7 @@ def fit_sarimax_component(
             "observations; at least 100 are required."
         )
 
-    model = SARIMAX(
-        endog=endog,
-        order=order,
-        seasonal_order=seasonal_order,
-        trend="c",
-        enforce_stationarity=False,
-        enforce_invertibility=False,
-        simple_differencing=False,
-    )
+    model = _sarimax_model(endog, order, seasonal_order)
     result = model.fit(disp=False, maxiter=maxiter)
     converged = bool(getattr(result, "mle_retvals", {}).get("converged", True))
     if not converged:
@@ -129,7 +155,7 @@ def rolling_sarimax_predictions(
                 )
                 update_values = series.reindex(update_index)
                 update_values.index = update_index
-                result = result.append(update_values, refit=False)
+                result = result.extend(update_values)
                 current_results[idx] = result
                 current_last_times[idx] = origin
 
@@ -170,13 +196,14 @@ def build_sequence_matrix(
         if end_position < lookback_hours - 1:
             continue
         start_position = end_position - lookback_hours + 1
-        window_index = index[start_position : end_position + 1]
-        expected_index = pd.date_range(
-            end= index[end_position],
-            periods=lookback_hours,
-            freq="h",
-        )
-        if not window_index.equals(expected_index):
+        # `index` is sorted and de-duplicated, so the window is a contiguous
+        # hourly sequence exactly when it spans (lookback_hours - 1) hours.
+        # Compare the span rather than using DatetimeIndex.equals(), which
+        # returns False when the two indexes have different datetime units
+        # (Hopsworks returns microseconds; pd.date_range may build nanoseconds).
+        if (index[end_position] - index[start_position]) != pd.Timedelta(
+            hours=lookback_hours - 1
+        ):
             continue
         sequences.append(matrix[start_position : end_position + 1])
         kept_positions.append(row_position)
@@ -276,8 +303,22 @@ def predict_registered_artifact(
             build_hourly_source_series(context.joined_data, column)
             for column in source_columns
         ]
+        if "results" in bundle:  # artifacts registered before the slim format
+            fitted_results = bundle["results"]
+        else:
+            fitted_results = [
+                rebuild_sarimax_result(
+                    context.joined_data,
+                    column,
+                    bundle["training_end_timestamp"],
+                    params,
+                    bundle["order"],
+                    bundle["seasonal_order"],
+                )
+                for column, params in zip(source_columns, bundle["params"])
+            ]
         predictions = rolling_sarimax_predictions(
-            results=bundle["results"],
+            results=fitted_results,
             source_columns=source_columns,
             series_list=series_list,
             training_end_timestamp=bundle["training_end_timestamp"],
