@@ -81,10 +81,17 @@ def _write_candidate_artifacts(candidate: dict, run_id: str, baseline_score: flo
     if artifact_type == "sklearn":
         joblib.dump(candidate["model"], directory / "model.joblib", compress=3)
     elif artifact_type == "sarimax":
-        # Store fitted states and source metadata; current observed data is read
-        # from Hopsworks at inference time, not duplicated inside the artifact.
+        # Store only the fitted parameters (~1 KB). The full statsmodels results
+        # object was ~600 MB per target because it carries per-timestep Kalman
+        # matrices; inference rebuilds the state from Feature Store data.
+        parameters = candidate["model_parameters"]
         bundle = {
-            "results": candidate["model_bundle"]["results"],
+            "params": [
+                np.asarray(result.params, dtype=float)
+                for result in candidate["model_bundle"]["results"]
+            ],
+            "order": list(parameters["order"]),
+            "seasonal_order": list(parameters["seasonal_order"]),
             "source_columns": candidate["model_bundle"]["source_columns"],
             "training_end_timestamp": candidate["model_bundle"]["training_end_timestamp"],
         }
@@ -168,10 +175,21 @@ def get_or_create_champion_group(fs):
 
 def read_champion_record(fs, target: str) -> dict | None:
     group = get_or_create_champion_group(fs)
-    if group.id is None:          # never saved, so no champion yet
-        return None
-    records = group.read()
-    if records is None or records.empty:
+    try:
+        records = group.read()
+
+    except Exception as exc:
+        if "no delta logs found" in str(exc).lower():
+            logger.info(
+                "No existing champion found for %s. "
+                "This is the initial training run.",
+                target,
+            )
+            return None
+
+        raise
+
+    if records is None or records.empty or group.id is None:
         return None
     matches = records.loc[records["target"].astype(str) == str(target)]
     if matches.empty:
