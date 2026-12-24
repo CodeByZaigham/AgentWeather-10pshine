@@ -3,6 +3,7 @@ on: workflow_dispatch
 jobs:
   migrate:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     env:
         HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
         HOPSWORKS_PROJECT: ${{ secrets.HOPSWORKS_PROJECT }}
@@ -14,3 +15,4 @@ jobs:
       - run: pip install -r injestion_requirements.txt
       - run: python -m src.training.prepare_training_data
       - run: python -m src.training.baseline
+      - run: python -m src.training.evaluate_models
