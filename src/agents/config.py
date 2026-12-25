@@ -154,3 +154,44 @@ TABLES: dict[str, dict] = {
 }
 
 
+METRICS: dict[str, dict] = {
+    "aqi": {"label": "AQI (US)", "unit": "AQI", "source": "aqi_mean", "lo": 0.0, "hi": 500.0},
+    "temperature": {"label": "Temperature", "unit": "°C", "source": "temperature", "lo": -10.0, "hi": 55.0},
+    "precipitation": {"label": "Precipitation", "unit": "mm", "source": "precipitation", "lo": 0.0, "hi": None},
+    "rain_probability": {"label": "Rain probability", "unit": "%", "source": "precipitation_probability", "lo": 0.0, "hi": 100.0},
+    "humidity": {"label": "Humidity", "unit": "%", "source": "humidity", "lo": 0.0, "hi": 100.0},
+    "uv_index": {"label": "UV index", "unit": "", "source": "uv_index", "lo": 0.0, "hi": 16.0},
+    "wind_speed": {"label": "Wind speed", "unit": "km/h", "source": "wind_speed", "lo": 0.0, "hi": None},
+    "wind_direction": {"label": "Wind direction", "unit": "°", "source": None, "lo": None, "hi": None},
+}
+
+# Drift thresholds
+DATA_DRIFT_WINDOW_HOURS = 7 * 24      # "live" window compared with the reference
+DATA_DRIFT_PSI_THRESHOLD = 0.25       # PSI > 0.25 is the conventional "significant shift"
+DATA_DRIFT_REFERENCE_GAP_DAYS = 30    # reference = history older than this
+DATA_DRIFT_SEASON_WINDOW_DAYS = 21    # +/- days around today's day-of-year
+DATA_DRIFT_MIN_REFERENCE_ROWS = 200
+MODEL_DRIFT_WINDOW_HOURS = 7 * 24
+MODEL_DRIFT_RATIO_THRESHOLD = 1.5     # recent error > 1.5 x validation error
+MODEL_DRIFT_MIN_SAMPLES = 24
+DRIFT_CHECK_EVERY_HOURS = 6
+RETRAIN_COOLDOWN_HOURS = 24           # never trigger two drift retrains inside this window
+
+# Report schedule
+DAILY_REPORT_LOCAL_HOUR = 6           # first run at/after 06:00 Karachi time each day
+
+# LLM (Groq)
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+# Tried in order. Override with GROQ_MODELS="model_a,model_b".
+DEFAULT_GROQ_MODELS = ["llama-3.3-70b-versatile", "openai/gpt-oss-20b", "llama-3.1-8b-instant"]
+LLM_TIMEOUT_SECONDS = 25
+LLM_ATTEMPTS_PER_MODEL = 2
+LLM_TOTAL_BUDGET_SECONDS = 90
+
+
+# you can configure your own list of groq models in env
+def groq_models() -> list[str]:
+    configured = os.getenv("GROQ_MODELS", "")
+    models = [m.strip() for m in configured.split(",") if m.strip()]
+    return models or list(DEFAULT_GROQ_MODELS)
+
