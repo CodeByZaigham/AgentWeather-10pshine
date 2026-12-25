@@ -175,6 +175,8 @@ def get_or_create_champion_group(fs):
 
 def read_champion_record(fs, target: str) -> dict | None:
     group = get_or_create_champion_group(fs)
+    if group.id is None:
+        return None
     try:
         records = group.read()
 
