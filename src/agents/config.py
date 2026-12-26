@@ -181,11 +181,12 @@ RETRAIN_COOLDOWN_HOURS = 24           # never trigger two drift retrains inside 
 DAILY_REPORT_LOCAL_HOUR = 6           # first run at/after 06:00 Karachi time each day
 
 # LLM (Groq)
-GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 # Tried in order. Override with GROQ_MODELS="model_a,model_b".
 DEFAULT_GROQ_MODELS = ["llama-3.3-70b-versatile", "openai/gpt-oss-20b", "llama-3.1-8b-instant"]
 LLM_TIMEOUT_SECONDS = 25
-LLM_ATTEMPTS_PER_MODEL = 2
+LLM_ATTEMPTS_PER_MODEL = 2            # same-model attempts (LangChain with_retry) before the next model
+LLM_RETRY_INITIAL_SECONDS = 1.0       # exponential back-off with jitter between those attempts
+LLM_RETRY_MAX_SECONDS = 6.0
 LLM_TOTAL_BUDGET_SECONDS = 90
 
 
