@@ -97,3 +97,63 @@ class _LocalBackend:
         return _filter_since(table, frame, since)
 
 
+class _HopsworksBackend:
+    name = "hopsworks"
+
+    def __init__(self):
+        from src.training.training_store import get_feature_store
+
+        self.fs = get_feature_store()
+        self._groups: dict[str, object] = {}
+
+    def _group(self, table: str, create: bool):
+        if table in self._groups:
+            return self._groups[table]
+        spec = config.TABLES[table]
+        group = None
+        if create:
+            from src.training.training_store import get_or_create_delta_feature_group
+
+            group = get_or_create_delta_feature_group(
+                self.fs,
+                name=table,
+                version=config.TABLE_VERSION,
+                description=spec["description"],
+                primary_key=spec["primary_key"],
+                event_time=spec["event_time"],
+            )
+        else:
+            try:
+                group = self.fs.get_feature_group(name=table, version=config.TABLE_VERSION)
+            except Exception:  # not created yet
+                group = None
+        if group is not None:
+            self._groups[table] = group
+        return group
+
+    def insert(self, table: str, frame: pd.DataFrame) -> None:
+        self._group(table, create=True).insert(
+            frame,
+            overwrite=False,
+            operation="upsert",
+            write_options={"wait_for_job": True},
+        )
+
+    def read(self, table: str, since: pd.Timestamp | None) -> pd.DataFrame:
+        group = self._group(table, create=False)
+        if group is None:
+            return coerce(table, [])
+        frame = None
+        event_time = config.TABLES[table]["event_time"]
+        if since is not None:
+            try:  # push the time filter down to the query engine when it is supported
+                frame = group.select_all().filter(group.get_feature(event_time) >= since).read()
+            except Exception as exc:
+                logger.info("Filtered read of %s unsupported (%s); reading all rows.", table, exc)
+        if frame is None:
+            frame = group.read()
+        if frame is None or frame.empty:
+            return coerce(table, [])
+        return _filter_since(table, coerce(table, frame), since)
+
+
