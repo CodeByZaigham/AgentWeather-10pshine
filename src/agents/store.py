@@ -43,3 +43,31 @@ def utcnow() -> pd.Timestamp:
     return pd.Timestamp.now(tz="UTC").tz_localize(None).floor("us")
 
 
+def new_id(prefix: str = "") -> str:
+    return f"{prefix}{uuid.uuid4().hex[:16]}"
+
+
+def coerce(table: str, data) -> pd.DataFrame:
+    """Return `data` as a DataFrame with exactly the table's columns and dtypes."""
+    schema = config.TABLES[table]["schema"]
+    frame = data.copy() if isinstance(data, pd.DataFrame) else pd.DataFrame(list(data))
+    for column in schema:
+        if column not in frame.columns:
+            frame[column] = None
+    frame = frame[list(schema)].copy()
+
+    for column, kind in schema.items():
+        if kind == "ts":
+            values = pd.to_datetime(frame[column], utc=True, errors="coerce")
+            frame[column] = values.dt.tz_localize(None).astype("datetime64[us]")
+        elif kind == "int":
+            frame[column] = (
+                pd.to_numeric(frame[column], errors="coerce").fillna(0).astype("int64")
+            )
+        elif kind == "float":
+            frame[column] = pd.to_numeric(frame[column], errors="coerce").astype("float64")
+        else:
+            frame[column] = frame[column].where(frame[column].notna(), "").astype(str)
+    return frame.reset_index(drop=True)
+
+
