@@ -1,0 +1,45 @@
+"""Forecast Ledger and monitoring store for the agent layer.
+
+One small class, `LedgerStore`, is the only thing the agents use to persist
+anything: forecasts, LLM call logs, failures, alerts, reports, drift events and
+the key/value state that the agents share between runs.
+
+Two interchangeable backends:
+
+* ``hopsworks``  - production. Each table is a Delta Feature Group, written with
+  an upsert. Rows are buffered in memory and written ONCE per table in
+  ``flush()``, because every Hopsworks insert costs several seconds.
+* ``local``      - JSON-lines files under ``data/logs_local``. Used for local
+  development and the unit tests, and it needs no network.
+
+Resilience (your README documents a HopsFS write outage): if a Hopsworks write
+fails, the rows are NOT lost and the agent run does not crash. They are spilled
+to ``data/logs_fallback/<table>/*.jsonl`` and replayed at the start of the next
+run. In GitHub Actions the workflow uploads that folder as an artifact so the
+rows survive even when the runner is discarded.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import uuid
+from pathlib import Path
+
+import pandas as pd
+
+from src.agents import config
+
+logger = logging.getLogger(__name__)
+
+ROOT = Path(__file__).resolve().parents[2]
+LOCAL_ROOT = ROOT / "data" / "logs_local"
+FALLBACK_ROOT = ROOT / "data" / "logs_fallback"
+
+
+def utcnow() -> pd.Timestamp:
+    """Current time as a timezone-naive UTC timestamp (project convention)."""
+    return pd.Timestamp.now(tz="UTC").tz_localize(None).floor("us")
+
+
