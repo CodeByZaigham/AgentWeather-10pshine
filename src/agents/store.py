@@ -157,3 +157,11 @@ class _HopsworksBackend:
         return _filter_since(table, coerce(table, frame), since)
 
 
+def _filter_since(table: str, frame: pd.DataFrame, since) -> pd.DataFrame:
+    if since is None or frame.empty:
+        return frame
+    column = config.TABLES[table]["event_time"]
+    cutoff = pd.Timestamp(since).tz_localize(None) if pd.Timestamp(since).tzinfo else pd.Timestamp(since)
+    return frame.loc[frame[column] >= cutoff].reset_index(drop=True)
+
+
