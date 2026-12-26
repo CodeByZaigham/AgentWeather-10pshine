@@ -71,3 +71,29 @@ def coerce(table: str, data) -> pd.DataFrame:
     return frame.reset_index(drop=True)
 
 
+class _LocalBackend:
+    name = "local"
+
+    def __init__(self, root: Path = LOCAL_ROOT):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def _path(self, table: str) -> Path:
+        return self.root / f"{table}.jsonl"
+
+    def insert(self, table: str, frame: pd.DataFrame) -> None:
+        payload = frame.to_json(orient="records", lines=True, date_format="iso").rstrip("\n")
+        with self._path(table).open("a", encoding="utf-8") as handle:
+            handle.write(payload + "\n")
+
+    def read(self, table: str, since: pd.Timestamp | None) -> pd.DataFrame:
+        path = self._path(table)
+        if not path.exists() or path.stat().st_size == 0:
+            return coerce(table, [])
+        frame = pd.read_json(path, lines=True, convert_dates=False, dtype=False)
+        frame = coerce(table, frame)
+        # mimic the Feature Group upsert: the last write for a primary key wins
+        frame = frame.drop_duplicates(config.TABLES[table]["primary_key"], keep="last")
+        return _filter_since(table, frame, since)
+
+
