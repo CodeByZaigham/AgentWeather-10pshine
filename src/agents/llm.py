@@ -53,3 +53,57 @@ class InvalidOutput(Exception):
         self.status = status
 
 
+class LLMBudgetExceeded(Exception):
+    """The total time allowed for one call (all models and retries) is used up."""
+
+
+# Same model again: transient problems and unusable output. A 429 is NOT retried on the same
+# model, because Groq rate limits are per model; the next model in the chain is the better answer.
+RETRYABLE = (groq.APIConnectionError, groq.InternalServerError, InvalidOutput, OutputParserException)
+# Move to the next model. AuthenticationError / PermissionDeniedError are deliberately absent:
+# another model cannot fix a bad key, so those stop the chain immediately.
+FALLBACK_ON = (
+    groq.RateLimitError,
+    groq.APIConnectionError,
+    groq.InternalServerError,
+    groq.NotFoundError,
+    groq.BadRequestError,
+    groq.UnprocessableEntityError,
+    groq.ConflictError,
+    groq.APIResponseValidationError,
+    InvalidOutput,
+    OutputParserException,
+)
+
+
+def classify(error: BaseException) -> str:
+    """Short status string stored in the log tables."""
+    if isinstance(error, InvalidOutput):
+        return error.status
+    if isinstance(error, OutputParserException):
+        return "invalid_output"
+    if isinstance(error, (groq.AuthenticationError, groq.PermissionDeniedError)):
+        return "auth_error"
+    if isinstance(error, groq.RateLimitError):
+        return "rate_limited"
+    if isinstance(error, groq.APITimeoutError):
+        return "timeout"
+    if isinstance(error, groq.APIConnectionError):
+        return "connection_error"
+    if isinstance(error, groq.NotFoundError):
+        return "model_unavailable"
+    if isinstance(error, (groq.BadRequestError, groq.UnprocessableEntityError, groq.ConflictError)):
+        return "bad_request"
+    if isinstance(error, groq.APIStatusError):
+        return "server_error"
+    if isinstance(error, groq.APIResponseValidationError):
+        return "malformed_response"
+    if isinstance(error, LLMBudgetExceeded):
+        return "budget_exhausted"
+    return "error"
+
+
+def _error_text(error: BaseException) -> str:
+    return f"{type(error).__name__}: {str(error)[:300]}"
+
+
