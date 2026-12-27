@@ -118,3 +118,13 @@ class LLMResult:
     attempts: int = 0
 
 
+@dataclass
+class _Attempt:
+    model: str
+    number: int
+    prompt: str
+    begun: float
+    text: str = ""
+    latency_ms: int = 0
+
+
