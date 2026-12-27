@@ -165,3 +165,116 @@ def _filter_since(table: str, frame: pd.DataFrame, since) -> pd.DataFrame:
     return frame.loc[frame[column] >= cutoff].reset_index(drop=True)
 
 
+class LedgerStore:
+    """Buffered writer/reader for every agent-layer table."""
+
+    def __init__(self, backend: str = "auto", fallback_root: Path = FALLBACK_ROOT, local_root: Path = LOCAL_ROOT):
+        if backend == "auto":
+            backend = "hopsworks" if os.getenv("HOPSWORKS_API_KEY") else "local"
+        self.backend_name = backend
+        self._local_root = local_root
+        self._backend = None
+        self.fallback_root = Path(fallback_root)
+        self._buffer: dict[str, list[dict]] = {}
+        self.last_flush: dict[str, str] = {}
+
+    @property
+    def backend(self):
+        if self._backend is None:
+            self._backend = _LocalBackend(self._local_root) if self.backend_name == "local" else _HopsworksBackend()
+        return self._backend
+
+    # ------------------------------------------------------------------ write
+    def append(self, table: str, rows: list[dict] | dict) -> None:
+        if table not in config.TABLES:
+            raise KeyError(f"Unknown ledger table: {table}")
+        if isinstance(rows, dict):
+            rows = [rows]
+        self._buffer.setdefault(table, []).extend(rows)
+
+    def log_failure(self, *, agent: str, kind: str, status: str, error: str, fallback: str = "", run_id: str = "") -> None:
+        self.append(
+            config.AGENT_FAILURES,
+            {
+                "failure_id": new_id("f_"),
+                "timestamp": utcnow(),
+                "agent": agent,
+                "kind": kind,
+                "status": status,
+                "error_message": str(error)[:2000],
+                "fallback_used": fallback,
+                "run_id": run_id,
+            },
+        )
+
+    def flush(self) -> dict[str, str]:
+        """Write every buffered table once. Never raises; failed tables are spilled to disk."""
+        outcome: dict[str, str] = {}
+        for table, rows in list(self._buffer.items()):
+            if not rows:
+                continue
+            frame = coerce(table, rows)
+            try:
+                self.backend.insert(table, frame)
+                outcome[table] = f"ok ({len(frame)} rows)"
+            except Exception as exc:
+                self._spill(table, frame)
+                outcome[table] = f"spilled to disk: {type(exc).__name__}: {str(exc)[:200]}"
+                logger.error("Could not write %s to %s: %s", table, self.backend_name, exc)
+            self._buffer[table] = []
+        self.last_flush = outcome
+        return outcome
+
+    def _spill(self, table: str, frame: pd.DataFrame) -> None:
+        folder = self.fallback_root / table
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{utcnow().strftime('%Y%m%dT%H%M%S%f')}.jsonl"
+        payload = frame.to_json(orient="records", lines=True, date_format="iso").rstrip("\n")
+        path.write_text(payload + "\n", encoding="utf-8")
+
+    def replay_fallback(self) -> int:
+        """Retry rows that an earlier run could not write. Returns rows replayed."""
+        replayed = 0
+        if not self.fallback_root.exists():
+            return 0
+        for path in sorted(self.fallback_root.glob("*/*.jsonl")):
+            table = path.parent.name
+            if table not in config.TABLES:
+                continue
+            try:
+                frame = coerce(table, pd.read_json(path, lines=True, convert_dates=False, dtype=False))
+                self.backend.insert(table, frame)
+                path.unlink()
+                replayed += len(frame)
+            except Exception as exc:
+                logger.warning("Replay of %s failed, keeping the file: %s", path.name, exc)
+                break  # the store is still unreachable; do not hammer it
+        if replayed:
+            logger.info("Replayed %s previously spilled rows.", replayed)
+        return replayed
+
+    # ------------------------------------------------------------------- read
+    def read(self, table: str, since: pd.Timestamp | None = None) -> pd.DataFrame:
+        return self.backend.read(table, since)
+
+    def read_state(self) -> dict:
+        frame = self.read(config.AGENT_STATE)
+        state: dict = {}
+        if frame.empty:
+            return state
+        for row in frame.sort_values("updated_at").itertuples(index=False):
+            try:
+                state[row.key] = json.loads(row.value_json)
+            except (TypeError, ValueError):
+                continue
+        return state
+
+    def write_state(self, updates: dict) -> None:
+        now = utcnow()
+        self.append(
+            config.AGENT_STATE,
+            [
+                {"key": key, "value_json": json.dumps(value, default=str), "updated_at": now}
+                for key, value in updates.items()
+            ],
+        )
