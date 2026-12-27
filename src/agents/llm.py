@@ -107,3 +107,14 @@ def _error_text(error: BaseException) -> str:
     return f"{type(error).__name__}: {str(error)[:300]}"
 
 
+@dataclass
+class LLMResult:
+    ok: bool
+    value: Any = None          # parsed output (str for text, dict for JSON)
+    text: str = ""             # raw text the model returned
+    model: str = ""
+    status: str = ""
+    error: str = ""
+    attempts: int = 0
+
+
