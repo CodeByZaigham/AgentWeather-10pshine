@@ -186,3 +186,138 @@ class AttemptLogger(BaseCallbackHandler):
         self.client.log_attempt(self.agent, self.purpose, attempt, status, error)
 
 
+class LLMClient:
+    def __init__(
+        self,
+        store: LedgerStore,
+        run_id: str,
+        *,
+        api_key: str | None = None,
+        models: list[str] | None = None,
+        enabled: bool = True,
+        http_client: Any = None,
+        retry_wait: bool = True,
+    ):
+        self.store = store
+        self.run_id = run_id
+        self.api_key = api_key if api_key is not None else os.getenv("GROQ_API_KEY", "")
+        self.models = models or config.groq_models()
+        self.enabled = enabled
+        self.http_client = http_client   # optional httpx.Client (tests inject a mock transport)
+        self.retry_wait = retry_wait
+
+    # ------------------------------------------------------------------ public
+    def invoke(
+        self,
+        *,
+        agent: str,
+        purpose: str,
+        prompt: ChatPromptTemplate,
+        inputs: dict[str, Any],
+        parser: BaseOutputParser | None = None,
+        validator: Validator | None = None,
+        temperature: float = 0.3,
+        max_tokens: int = 1200,
+        json_mode: bool = False,
+    ) -> LLMResult:
+        if not self.enabled:
+            return self._fail_without_call(agent, purpose, "disabled", "LLM disabled for this run (--no-llm).")
+        if not self.api_key:
+            return self._fail_without_call(agent, purpose, "missing_api_key", "GROQ_API_KEY is not set.")
+
+        deadline = time.monotonic() + config.LLM_TOTAL_BUDGET_SECONDS
+        chains = [
+            self._model_chain(model, prompt, parser or StrOutputParser(), validator, temperature, max_tokens, json_mode, deadline)
+            for model in self.models
+        ]
+        chain = chains[0].with_fallbacks(chains[1:], exceptions_to_handle=FALLBACK_ON) if len(chains) > 1 else chains[0]
+
+        logger_cb = AttemptLogger(self, agent, purpose)
+        try:
+            value = chain.invoke(inputs, config={"callbacks": [logger_cb], "run_name": f"{agent}:{purpose}"})
+        except Exception as exc:  # noqa: BLE001 - every failure becomes a template fallback
+            status = classify(exc)
+            logger.warning("%s: LLM unavailable after %s attempt(s) (%s); using template.", agent, logger_cb.total_attempts, status)
+            if status == "budget_exhausted":
+                self._log_failure_row(agent, purpose, "none", 0, status, _error_text(exc))
+            return LLMResult(ok=False, status=status, error=_error_text(exc), attempts=logger_cb.total_attempts)
+
+        text = value if isinstance(value, str) else getattr(value, "content", "") or ""
+        return LLMResult(
+            ok=True, value=value, text=text if isinstance(value, str) else "",
+            model=logger_cb.success_model, status="success", attempts=logger_cb.total_attempts,
+        )
+
+    # ---------------------------------------------------------------- internals
+    def _model_chain(self, model, prompt, parser, validator, temperature, max_tokens, json_mode, deadline) -> Runnable:
+        llm = ChatGroq(
+            model=model,
+            api_key=self.api_key,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            timeout=config.LLM_TIMEOUT_SECONDS,
+            max_retries=0,              # retries are done (and logged) by the LangChain layer below
+            http_client=self.http_client,
+        )
+        if json_mode:
+            llm = llm.bind(response_format={"type": "json_object"})
+
+        def budget_guard(inputs):
+            if time.monotonic() > deadline:
+                raise LLMBudgetExceeded(f"LLM time budget of {config.LLM_TOTAL_BUDGET_SECONDS}s exhausted.")
+            return inputs
+
+        def check(value):
+            if value is None or (isinstance(value, str) and not value.strip()):
+                raise InvalidOutput("The model returned an empty message.", status="empty_response")
+            if validator is not None:
+                valid, reason = validator(value)
+                if not valid:
+                    raise InvalidOutput(reason)
+            return value
+
+        chain = (
+            RunnableLambda(budget_guard, name="budget_guard")
+            | prompt
+            | llm
+            | parser
+            | RunnableLambda(check, name=VALIDATE_STEP)
+        ).with_config(tags=[f"model:{model}"], metadata={"model": model})
+        return chain.with_retry(
+            retry_if_exception_type=RETRYABLE,
+            stop_after_attempt=config.LLM_ATTEMPTS_PER_MODEL,
+            wait_exponential_jitter=self.retry_wait,
+            exponential_jitter_params={"initial": config.LLM_RETRY_INITIAL_SECONDS, "max": config.LLM_RETRY_MAX_SECONDS},
+        )
+
+    def log_attempt(self, agent: str, purpose: str, attempt: _Attempt, status: str, error: str) -> None:
+        self.store.append(
+            config.AGENT_CALLS,
+            {
+                "call_id": new_id("c_"),
+                "timestamp": utcnow(),
+                "agent": agent,
+                "purpose": purpose,
+                "model": attempt.model,
+                "attempt": attempt.number,
+                "prompt": attempt.prompt[:MAX_LOGGED_CHARS],
+                "response": attempt.text[:MAX_LOGGED_CHARS],
+                "latency_ms": attempt.latency_ms,
+                "status": status,
+                "error_message": error,
+                "run_id": self.run_id,
+            },
+        )
+        if status != "success":
+            self.store.log_failure(
+                agent=agent, kind="llm_call", status=status, error=f"[{attempt.model}] {error}",
+                fallback="next_attempt_or_template", run_id=self.run_id,
+            )
+
+    def _log_failure_row(self, agent, purpose, model, number, status, error) -> None:
+        self.log_attempt(agent, purpose, _Attempt(model, number, "", time.monotonic()), status, error)
+
+    def _fail_without_call(self, agent: str, purpose: str, status: str, error: str) -> LLMResult:
+        # No request was made, but the failure must still be visible on the dashboard.
+        self._log_failure_row(agent, purpose, "none", 0, status, error)
+        return LLMResult(ok=False, status=status, error=error)
