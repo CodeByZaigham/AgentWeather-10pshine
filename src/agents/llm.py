@@ -128,3 +128,61 @@ class _Attempt:
     latency_ms: int = 0
 
 
+class AttemptLogger(BaseCallbackHandler):
+    """Writes one call-log row per model attempt (LLM failure, parser failure or validation failure)."""
+
+    raise_error = False  # a logging problem must never break the agent run
+
+    def __init__(self, client: "LLMClient", agent: str, purpose: str):
+        self.client, self.agent, self.purpose = client, agent, purpose
+        self.attempts_per_model: dict[str, int] = {}
+        self.total_attempts = 0
+        self.success_model = ""
+        self._running: dict[UUID, _Attempt] = {}
+        self._answered: _Attempt | None = None   # model replied; parser/validator has not decided yet
+        self._validators: set[UUID] = set()
+
+    # --- model call -------------------------------------------------------------------
+    def on_chat_model_start(self, serialized, messages, *, run_id, metadata=None, **kwargs):
+        model = (metadata or {}).get("model") or (metadata or {}).get("ls_model_name", "")
+        number = self.attempts_per_model[model] = self.attempts_per_model.get(model, 0) + 1
+        self.total_attempts += 1
+        prompt = "\n\n".join(f"[{m.type}]\n{m.content}" for m in messages[0])
+        self._running[run_id] = _Attempt(model, number, prompt, time.monotonic())
+
+    def on_llm_end(self, response, *, run_id, **kwargs):
+        attempt = self._running.pop(run_id, None)
+        if attempt is None:
+            return
+        attempt.latency_ms = int((time.monotonic() - attempt.begun) * 1000)
+        attempt.text = response.generations[0][0].text if response.generations and response.generations[0] else ""
+        self._answered = attempt
+
+    def on_llm_error(self, error, *, run_id, **kwargs):
+        attempt = self._running.pop(run_id, None)
+        if attempt is None:
+            return
+        attempt.latency_ms = int((time.monotonic() - attempt.begun) * 1000)
+        self._write(attempt, classify(error), _error_text(error))
+
+    # --- everything after the model: parser and validator --------------------------------
+    def on_chain_start(self, serialized, inputs, *, run_id, name=None, **kwargs):
+        if name == VALIDATE_STEP:
+            self._validators.add(run_id)
+
+    def on_chain_end(self, outputs, *, run_id, **kwargs):
+        if run_id in self._validators and self._answered is not None:
+            attempt, self._answered = self._answered, None
+            self.success_model = attempt.model
+            self._write(attempt, "success", "")
+
+    def on_chain_error(self, error, *, run_id, **kwargs):
+        if self._answered is not None:  # parser or validator rejected the model's answer
+            attempt, self._answered = self._answered, None
+            self._write(attempt, classify(error), _error_text(error))
+
+    # ----------------------------------------------------------------------------------
+    def _write(self, attempt: _Attempt, status: str, error: str) -> None:
+        self.client.log_attempt(self.agent, self.purpose, attempt, status, error)
+
+
