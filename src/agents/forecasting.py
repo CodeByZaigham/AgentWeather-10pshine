@@ -42,3 +42,63 @@ class ForecastResult:
     data_age_hours: float | None = None
 
 
+# --------------------------------------------------------------------- loading
+def load_feature_history() -> pd.DataFrame:
+    """Read the complete processed feature history from Hopsworks and validate it."""
+    from src.training.data_validation import validate_processed_features
+    from src.training.training_store import (
+        FEATURE_GROUP_NAME,
+        FEATURE_GROUP_VERSION,
+        get_feature_store,
+    )
+
+    fs = get_feature_store()
+    group = fs.get_feature_group(name=FEATURE_GROUP_NAME, version=FEATURE_GROUP_VERSION)
+    frame = group.read()
+    return validate_processed_features(frame, expected_city=config.CITY)
+
+
+class ChampionEngine:
+    """Looks up each target's champion in Hopsworks and downloads its artifact."""
+
+    def __init__(self):
+        from src.feature_store.hopsworks_client import get_hopsworks_project
+
+        project = get_hopsworks_project()
+        self.fs = project.get_feature_store()
+        self.model_registry = project.get_model_registry()
+        self._cache: dict[str, tuple | None] = {}
+
+    def champion(self, target: str):
+        """Return (artifact_dir, metadata, champion_record) or None when no champion exists."""
+        if target in self._cache:
+            return self._cache[target]
+        from src.training.register_models import load_registered_artifact, read_champion_record
+
+        record = read_champion_record(self.fs, target)
+        loaded = None
+        if record is not None:
+            directory, metadata = load_registered_artifact(
+                self.model_registry,
+                str(record["model_registry_name"]),
+                int(record["model_registry_version"]),
+            )
+            loaded = (directory, metadata, record)
+        self._cache[target] = loaded
+        return loaded
+
+    def champion_scores(self) -> dict[str, float]:
+        """Validation primary score of each champion (the 'usual validation error')."""
+        from src.training.register_models import read_champion_record
+
+        scores = {}
+        for target in config.METRICS:
+            try:
+                row = read_champion_record(self.fs, target)
+                if row is not None:
+                    scores[target] = float(row["validation_primary_score"])
+            except Exception as exc:  # a missing/unreadable champion table is not fatal
+                logger.info("No champion score for %s: %s", target, exc)
+        return scores
+
+
