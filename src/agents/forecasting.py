@@ -102,3 +102,18 @@ class ChampionEngine:
         return scores
 
 
+# ------------------------------------------------------------------ prediction
+def _clip(metric: str, values: np.ndarray) -> np.ndarray:
+    spec = config.METRICS[metric]
+    return np.clip(values, spec["lo"], spec["hi"]) if (spec["lo"] is not None or spec["hi"] is not None) else values
+
+
+def _persistence(metric: str, features: pd.DataFrame, origins: pd.DataFrame) -> np.ndarray:
+    if metric == "wind_direction":
+        return np.asarray(wind_direction_degrees(origins["wind_sine"], origins["wind_cosine"]), dtype=float)
+    source = config.METRICS[metric]["source"]
+    # AQI is observed sparsely; carry the last reading forward for at most 72 hours.
+    filled = pd.to_numeric(features[source], errors="coerce").ffill(limit=72)
+    return filled.reindex(origins.index).to_numpy(dtype=float)
+
+
