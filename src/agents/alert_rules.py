@@ -106,3 +106,47 @@ ADVICE = {  # rule_id -> (public, sensitive groups, outdoor workers)
 }
 
 
+# ------------------------------------------------------------------ derived
+def heat_index_celsius(temp_c, rel_humidity) -> np.ndarray:
+    """NWS (Rothfusz) heat index in degrees Celsius; equals the air temperature when it is cool."""
+    t = np.asarray(temp_c, dtype=float) * 9 / 5 + 32
+    r = np.clip(np.asarray(rel_humidity, dtype=float), 0, 100)
+    simple = 0.5 * (t + 61.0 + (t - 68.0) * 1.2 + r * 0.094)
+    full = (
+        -42.379 + 2.04901523 * t + 10.14333127 * r - 0.22475541 * t * r
+        - 6.83783e-3 * t**2 - 5.481717e-2 * r**2 + 1.22874e-3 * t**2 * r
+        + 8.5282e-4 * t * r**2 - 1.99e-6 * t**2 * r**2
+    )
+    dry = (r < 13) & (t >= 80) & (t <= 112)
+    full = np.where(dry, full - ((13 - r) / 4) * np.sqrt(np.abs((17 - np.abs(t - 95.0)) / 17)), full)
+    humid = (r > 85) & (t >= 80) & (t <= 87)
+    full = np.where(humid, full + ((r - 85) / 10) * ((87 - t) / 5), full)
+    hi_f = np.where((simple + t) / 2 >= 80, full, simple)
+    hi_c = np.maximum((hi_f - 32) * 5 / 9, (t - 32) * 5 / 9)
+    return np.where(np.isnan(t) | np.isnan(r), np.nan, hi_c)
+
+
+def local_label(timestamp) -> str:
+    if timestamp is None or pd.isna(timestamp):
+        return "unknown time"
+    stamp = pd.Timestamp(timestamp)
+    stamp = stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp
+    return stamp.tz_convert(config.LOCAL_TIMEZONE).strftime("%a %H:%M")
+
+
+# ----------------------------------------------------------------- evaluation
+def _hazard(rule_id, metric, title, level, peak_value, peak_time, window, unit) -> dict:
+    return {
+        "rule_id": rule_id,
+        "metric": metric,
+        "title": title,
+        "level": int(level),
+        "level_name": LEVEL_NAMES[int(level)],
+        "peak_value": float(peak_value),
+        "peak_time": peak_time,
+        "window_start": window[0],
+        "window_end": window[-1],
+        "unit": unit,
+    }
+
+
