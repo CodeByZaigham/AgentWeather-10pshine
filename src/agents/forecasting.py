@@ -117,3 +117,25 @@ def _persistence(metric: str, features: pd.DataFrame, origins: pd.DataFrame) -> 
     return filled.reindex(origins.index).to_numpy(dtype=float)
 
 
+def _model_predict(engine, metric: str, features: pd.DataFrame, origins: pd.DataFrame):
+    from src.training.model_common import validate_prediction_array
+    from src.training.model_inference import predict_registered_artifact
+
+    champion = engine.champion(metric)
+    if champion is None:
+        return None
+    directory, metadata, record = champion
+    context = SimpleNamespace(joined_data=features, datasets={})
+    predictions, _ = predict_registered_artifact(directory, context, metric, "forecast", split_df=origins)
+    predictions = validate_prediction_array(metric, predictions, len(origins), model_label=metadata.get("algorithm", "champion"))
+    if metric == "wind_direction":
+        values = np.asarray(wind_direction_degrees(predictions[:, 0], predictions[:, 1]), dtype=float)
+    else:
+        values = _clip(metric, predictions[:, 0])
+    return values, {
+        "algorithm": str(record.get("algorithm", metadata.get("algorithm", ""))),
+        "model_name": str(record["model_registry_name"]),
+        "model_version": int(record["model_registry_version"]),
+    }
+
+
