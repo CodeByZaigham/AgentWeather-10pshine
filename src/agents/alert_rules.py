@@ -42,3 +42,67 @@ TOTAL_RULES = [
 WIND_SHIFT_DEGREES = 90.0
 WIND_SHIFT_MIN_SPEED = 30.0
 
+ADVICE = {  # rule_id -> (public, sensitive groups, outdoor workers)
+    "aqi_high": (
+        "Reduce long or intense outdoor activity and keep windows closed.",
+        "Stay indoors, keep inhalers and medication within reach, and wear a well-fitted N95 mask if you must go out.",
+        "Wear an N95/FFP2 respirator, shorten exposure and take breaks in cleaner indoor air.",
+    ),
+    "heat_high": (
+        "Drink plenty of water and avoid the hottest hours of the afternoon.",
+        "Elderly people, children and those with heart or kidney conditions should stay in cool places and check on each other.",
+        "Schedule heavy work for early morning or evening, rest in shade every hour and drink water regularly.",
+    ),
+    "cold_low": (
+        "Dress in warm layers, especially in the early morning.",
+        "Keep elderly people, infants and those with respiratory illness warm and indoors.",
+        "Wear insulating layers and gloves for early-morning shifts.",
+    ),
+    "heat_index_high": (
+        "It will feel much hotter than the temperature shows; limit time in direct sun.",
+        "Heat illness risk is high for the elderly, children and people with chronic illness; stay cool and hydrated.",
+        "Take mandatory shade and water breaks; stop strenuous work at the peak of the heat.",
+    ),
+    "rain_rate_high": (
+        "Expect waterlogged roads; avoid low-lying underpasses and drive slowly.",
+        "Avoid unnecessary travel; people with limited mobility should plan for disruption.",
+        "Secure equipment, avoid work near drains, excavations and exposed electrical lines.",
+    ),
+    "rain_likely": (
+        "Carry an umbrella or rain jacket.",
+        "Plan trips around the rain and allow extra time.",
+        "Protect tools and materials from the rain and plan for slippery surfaces.",
+    ),
+    "humidity_high": (
+        "The air will feel muggy; keep cool and hydrated.",
+        "Humid air makes heat harder to tolerate for people with heart or breathing conditions.",
+        "Sweat evaporates poorly in humid air; take more frequent cooling breaks.",
+    ),
+    "humidity_low": (
+        "Very dry air; drink water and moisturise skin and lips.",
+        "Dry air can aggravate asthma and eye irritation; keep medication nearby.",
+        "Dust and dryness are likely; use eye protection and drink water regularly.",
+    ),
+    "uv_high": (
+        "Use sunscreen, a hat and sunglasses between late morning and mid-afternoon.",
+        "Children, and anyone with sensitive skin or eyes, should stay in shade around midday.",
+        "Cover skin, wear a wide-brimmed hat and reapply sunscreen during outdoor shifts.",
+    ),
+    "wind_high": (
+        "Secure loose objects and be careful with high-sided vehicles and bikes.",
+        "Strong winds can lift dust and irritate airways; limit time outdoors if you have asthma.",
+        "Avoid work at height and near cranes, scaffolding or hoardings; secure materials.",
+    ),
+    "wind_shift": (
+        "Wind direction is expected to change sharply; conditions at the coast may change quickly.",
+        "Sudden wind shifts can bring dust or humid sea air; keep medication handy.",
+        "Check lifting and loading plans; gusts may change direction without warning.",
+    ),
+    "rain_total_24h": (
+        "A lot of rain is expected today; avoid flood-prone streets and underpasses.",
+        "Stay home if possible; flooding can cut off access to medical care and cause power outages.",
+        "Pause work in low-lying or excavated areas and keep clear of flooded roads.",
+    ),
+}
+
+
