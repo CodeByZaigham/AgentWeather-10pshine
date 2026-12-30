@@ -201,3 +201,49 @@ def evaluate_hazards(wide: pd.DataFrame) -> list[dict]:
     return sorted(hazards, key=lambda h: (-h["level"], h["rule_id"]))
 
 
+def _largest_wind_shift(frame: pd.DataFrame) -> dict | None:
+    direction = pd.to_numeric(frame["wind_direction"], errors="coerce").to_numpy()
+    speed = pd.to_numeric(frame["wind_speed"], errors="coerce").to_numpy()
+    index = frame.index
+    best = (0.0, None, None)
+    for lag in range(1, 7):
+        if len(direction) <= lag:
+            break
+        delta = np.abs((direction[lag:] - direction[:-lag] + 180.0) % 360.0 - 180.0)
+        window_speed = np.maximum(speed[lag:], speed[:-lag])
+        valid = (window_speed >= WIND_SHIFT_MIN_SPEED) & np.isfinite(delta)
+        if valid.any():
+            masked = np.where(valid, delta, 0.0)
+            position = int(masked.argmax())
+            if masked[position] > best[0]:
+                best = (float(masked[position]), index[position + lag], (index[position], index[position + lag]))
+    if best[0] >= WIND_SHIFT_DEGREES and best[1] is not None:
+        return _hazard("wind_shift", "wind_direction", "Sharp wind shift", 1, best[0], best[1], list(best[2]), "° shift")
+    return None
+
+
+def alert_signature(hazards: list[dict]) -> list[str]:
+    """Order-independent fingerprint of the active hazards (rule + severity, not timing)."""
+    return sorted(f"{h['rule_id']}:{h['level']}" for h in hazards)
+
+
+# ------------------------------------------------------------------ wording
+def hazard_summary(hazard: dict) -> str:
+    peak = hazard["peak_value"]
+    value = f"{peak:.1f}" if abs(peak) < 10 else f"{peak:.0f}"
+    unit = f" {hazard['unit']}" if hazard["unit"] else ""
+    return (
+        f"{hazard['title']} ({hazard['level_name']}): forecast peak {value}{unit} "
+        f"around {local_label(hazard['peak_time'])} (Karachi time)."
+    )
+
+
+def template_messages(hazard: dict) -> dict[str, str]:
+    """Deterministic messages for the three audiences (the LLM fallback)."""
+    public, sensitive, workers = ADVICE[hazard["rule_id"]]
+    summary = hazard_summary(hazard)
+    return {
+        "public": f"{summary} {public}",
+        "sensitive_groups": f"{summary} {sensitive}",
+        "outdoor_workers": f"{summary} {workers}",
+    }
