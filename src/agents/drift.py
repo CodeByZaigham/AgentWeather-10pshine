@@ -73,3 +73,51 @@ def seasonal_reference(features: pd.DataFrame, now: pd.Timestamp) -> tuple[pd.Da
     return history, "all_history"
 
 
+def data_drift_events(features: pd.DataFrame) -> list[dict]:
+    """One event per metric comparing the last 7 days with the seasonal reference."""
+    features = features.sort_values("timestamp")
+    latest = pd.to_datetime(features["timestamp"], utc=True).max()
+    reference, reference_kind = seasonal_reference(features, latest)
+    live = features.loc[
+        pd.to_datetime(features["timestamp"], utc=True) >= latest - pd.Timedelta(hours=config.DATA_DRIFT_WINDOW_HOURS)
+    ]
+    events = []
+    for metric, columns in DATA_DRIFT_COLUMNS.items():
+        scores, ks_values, details = [], [], {}
+        for column in columns:
+            ref = pd.to_numeric(reference.get(column), errors="coerce").dropna() if column in reference else pd.Series(dtype=float)
+            cur = pd.to_numeric(live.get(column), errors="coerce").dropna() if column in live else pd.Series(dtype=float)
+            if len(ref) < config.DATA_DRIFT_MIN_REFERENCE_ROWS or len(cur) < config.MODEL_DRIFT_MIN_SAMPLES:
+                continue
+            scores.append(population_stability_index(ref, cur))
+            ks_values.append(float(stats.ks_2samp(ref, cur).statistic))
+            details[column] = {"reference_rows": int(len(ref)), "live_rows": int(len(cur))}
+        if not scores:
+            continue  # not enough data on one side (for example AQI before it has history)
+        score = float(np.nanmax(scores))
+        events.append(
+            {
+                "metric": metric,
+                "drift_type": "data",
+                "score": score,
+                "threshold": config.DATA_DRIFT_PSI_THRESHOLD,
+                "drifted": int(score > config.DATA_DRIFT_PSI_THRESHOLD),
+                "details": {"psi_by_column": dict(zip(columns, scores)), "ks_statistic": ks_values,
+                            "reference": reference_kind, **details},
+            }
+        )
+    return events
+
+
+def _recent_errors(metric: str, matured: pd.DataFrame, actual_features: pd.DataFrame) -> np.ndarray:
+    """Forecast errors for one metric (degrees for wind direction)."""
+    observed = actual_features.set_index("timestamp")
+    joined = matured.join(observed, on="forecast_timestamp", how="inner")
+    if metric == "wind_direction":
+        actual = np.asarray(wind_direction_degrees(joined["wind_sine"], joined["wind_cosine"]), dtype=float)
+        error = (joined["value"].to_numpy(dtype=float) - actual + 180.0) % 360.0 - 180.0
+    else:
+        error = joined["value"].to_numpy(dtype=float) - pd.to_numeric(joined[config.METRICS[metric]["source"]], errors="coerce").to_numpy(dtype=float)
+    return error[np.isfinite(error)]
+
+
