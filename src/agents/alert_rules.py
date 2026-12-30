@@ -150,3 +150,54 @@ def _hazard(rule_id, metric, title, level, peak_value, peak_time, window, unit) 
     }
 
 
+def evaluate_hazards(wide: pd.DataFrame) -> list[dict]:
+    """Return the hazards present in a 24-hour forecast.
+
+    `wide` is indexed by forecast timestamp (UTC) with one column per metric.
+    """
+    if wide is None or wide.empty:
+        return []
+    frame = wide.copy()
+    if {"temperature", "humidity"} <= set(frame.columns):
+        frame["heat_index"] = heat_index_celsius(frame["temperature"].to_numpy(), frame["humidity"].to_numpy())
+
+    hazards: list[dict] = []
+    for rule_id, column, title, direction, bands, unit in HOURLY_RULES:
+        if column not in frame.columns:
+            continue
+        series = pd.to_numeric(frame[column], errors="coerce").dropna()
+        if series.empty:
+            continue
+        reached = None
+        for level, threshold in sorted(bands):
+            hit = (series >= threshold) if direction == "high" else (series <= threshold)
+            if hit.any():
+                reached = (level, hit)
+        if reached is None:
+            continue
+        level, hit = reached
+        exceeding = series[hit]
+        peak_time = exceeding.idxmax() if direction == "high" else exceeding.idxmin()
+        hazards.append(_hazard(rule_id, column, title, level, series[peak_time], peak_time, list(exceeding.index), unit))
+
+    for rule_id, column, title, bands, unit in TOTAL_RULES:
+        if column not in frame.columns:
+            continue
+        series = pd.to_numeric(frame[column], errors="coerce").dropna()
+        if series.empty:
+            continue
+        total = float(series.sum())
+        level = max((lv for lv, th in bands if total >= th), default=0)
+        if level:
+            wet = series[series > 0.1]
+            window = list(wet.index) if len(wet) else list(series.index)
+            hazards.append(_hazard(rule_id, column, title, level, total, series.idxmax(), window, unit))
+
+    if {"wind_direction", "wind_speed"} <= set(frame.columns):
+        shift = _largest_wind_shift(frame)
+        if shift is not None:
+            hazards.append(shift)
+
+    return sorted(hazards, key=lambda h: (-h["level"], h["rule_id"]))
+
+
