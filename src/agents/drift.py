@@ -121,3 +121,41 @@ def _recent_errors(metric: str, matured: pd.DataFrame, actual_features: pd.DataF
     return error[np.isfinite(error)]
 
 
+def model_drift_events(ledger: pd.DataFrame, features: pd.DataFrame, validation_scores: dict[str, float]) -> list[dict]:
+    """Recent forecast error vs the champion's validation error, per metric."""
+    if ledger is None or ledger.empty or not validation_scores:
+        return []
+    frame = features.copy()
+    frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True).dt.tz_localize(None)
+    latest = frame["timestamp"].max()
+    start = latest - pd.Timedelta(hours=config.MODEL_DRIFT_WINDOW_HOURS)
+
+    forecasts = ledger.loc[
+        (ledger["source"] == "champion")
+        & (ledger["forecast_timestamp"] <= latest)
+        & (ledger["forecast_timestamp"] > start)
+    ]
+    # the same target hour is re-forecast every hour; judge the most recent forecast of it
+    forecasts = forecasts.sort_values("issued_at").drop_duplicates(["metric", "forecast_timestamp"], keep="last")
+
+    events = []
+    for metric, validation_error in validation_scores.items():
+        rows = forecasts.loc[forecasts["metric"] == metric]
+        if rows.empty or not np.isfinite(validation_error) or validation_error <= 0:
+            continue
+        errors = _recent_errors(metric, rows[["forecast_timestamp", "value"]], frame)
+        if len(errors) < config.MODEL_DRIFT_MIN_SAMPLES:
+            continue
+        recent_rmse = float(np.sqrt(np.mean(errors**2)))
+        ratio = recent_rmse / float(validation_error)
+        events.append(
+            {
+                "metric": metric,
+                "drift_type": "model",
+                "score": ratio,
+                "threshold": config.MODEL_DRIFT_RATIO_THRESHOLD,
+                "drifted": int(ratio > config.MODEL_DRIFT_RATIO_THRESHOLD),
+                "details": {"recent_rmse": recent_rmse, "validation_rmse": float(validation_error), "n_forecasts": int(len(errors))},
+            }
+        )
+    return events
