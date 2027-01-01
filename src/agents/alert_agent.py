@@ -120,3 +120,72 @@ def _to_jsonable(alert: dict) -> dict:
     return {k: (str(v) if isinstance(v, pd.Timestamp) else v) for k, v in alert.items()}
 
 
+def run(state: AgentState, deps: Deps) -> dict:
+    persisted = state.get("persisted", {})
+    previous_signature = persisted.get("last_alert_signature", [])
+    previous_alerts = {a["rule_id"]: a for a in persisted.get("last_alerts", [])}
+
+    hazards = evaluate_hazards(state["forecast"])
+    signature = alert_signature(hazards)
+    new_alerts = sorted(set(signature) - set(previous_signature))
+    changed = signature != previous_signature
+
+    messages: dict[str, dict] = {}
+    source = "template"
+    sources: dict[str, str] = {}
+    if hazards and changed:
+        messages, source = write_messages(hazards, deps)
+        sources = {h["rule_id"]: source for h in hazards}
+    elif hazards:  # unchanged: keep the wording written when the alert first appeared
+        for hazard in hazards:
+            old = previous_alerts.get(hazard["rule_id"])
+            if old and old.get("messages") and old.get("text_source") == "llm":
+                messages[hazard["rule_id"]] = old["messages"]
+                sources[hazard["rule_id"]] = "llm"
+            else:  # template wording is free to rebuild, and keeps the quoted peak time current
+                messages[hazard["rule_id"]] = template_messages(hazard)
+                sources[hazard["rule_id"]] = "template"
+
+    alerts = []
+    for hazard in hazards:
+        alert = {**hazard, "messages": messages[hazard["rule_id"]], "text_source": sources[hazard["rule_id"]], "summary": hazard_summary(hazard)}
+        alerts.append(alert)
+        if changed:
+            deps.store.append(
+                config.ALERTS,
+                {
+                    "alert_id": new_id("a_"),
+                    "issued_at": deps.now,
+                    **{k: hazard[k] for k in ("rule_id", "metric", "level", "level_name", "title", "peak_value", "peak_time", "window_start", "window_end")},
+                    "message_public": alert["messages"]["public"],
+                    "message_sensitive_groups": alert["messages"]["sensitive_groups"],
+                    "message_outdoor_workers": alert["messages"]["outdoor_workers"],
+                    "text_source": sources[hazard["rule_id"]],
+                    "status": "issued",
+                    "run_id": deps.run_id,
+                },
+            )
+
+    cleared = [rule for rule in {s.split(":")[0] for s in previous_signature} - {s.split(":")[0] for s in signature}]
+    for rule_id in cleared:
+        old = previous_alerts.get(rule_id, {})
+        deps.store.append(
+            config.ALERTS,
+            {
+                "alert_id": new_id("a_"), "issued_at": deps.now, "rule_id": rule_id,
+                "metric": old.get("metric", ""), "level": old.get("level", 0),
+                "level_name": old.get("level_name", ""), "title": old.get("title", rule_id),
+                "text_source": "template", "status": "cleared", "run_id": deps.run_id,
+            },
+        )
+
+    logger.info("%s: %s active hazard(s), %s new, %s cleared.", AGENT, len(hazards), len(new_alerts), len(cleared))
+    return {
+        "alerts": alerts,
+        "new_alert": bool(new_alerts),
+        "alert_signature": signature,
+        "updates": {
+            "last_alert_signature": signature,
+            "last_alerts": [_to_jsonable(a) for a in alerts],
+        },
+    }
