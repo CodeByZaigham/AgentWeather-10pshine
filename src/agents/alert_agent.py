@@ -75,3 +75,44 @@ def _facts(hazards: list[dict]) -> str:
     )
 
 
+def _validator(expected_rule_ids: set[str]):
+    def check(parsed: dict) -> tuple[bool, str]:
+        try:
+            items = {item["rule_id"]: item for item in parsed["alerts"]}
+        except (KeyError, TypeError):
+            return False, "Response is not the expected JSON structure."
+        for rule_id in expected_rule_ids:
+            item = items.get(rule_id)
+            if not item:
+                return False, f"Missing hazard {rule_id}."
+            for audience in AUDIENCES:
+                value = item.get(audience)
+                if not isinstance(value, str) or not 10 <= len(value.strip()) <= 700:
+                    return False, f"Missing or unusable '{audience}' message for {rule_id}."
+        return True, ""
+
+    return check
+
+
+def write_messages(hazards: list[dict], deps: Deps) -> tuple[dict[str, dict], str]:
+    """Return ({rule_id: {audience: text}}, 'llm' | 'template')."""
+    result = deps.llm.invoke(
+        agent=AGENT,
+        purpose="alert_messages",
+        prompt=ALERT_PROMPT,
+        inputs={"facts": _facts(hazards)},
+        parser=JsonOutputParser(),
+        validator=_validator({h["rule_id"] for h in hazards}),
+        temperature=0.2,
+        max_tokens=1500,
+        json_mode=True,
+    )
+    if result.ok:
+        items = {item["rule_id"]: item for item in result.value["alerts"]}
+        return {h["rule_id"]: {a: items[h["rule_id"]][a].strip() for a in AUDIENCES} for h in hazards}, "llm"
+
+    # Every failed attempt is already in the call and failure logs (see llm.py).
+    logger.warning("%s: using template wording (%s).", AGENT, result.status)
+    return {h["rule_id"]: template_messages(h) for h in hazards}, "template"
+
+
