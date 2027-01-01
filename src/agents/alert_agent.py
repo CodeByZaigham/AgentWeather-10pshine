@@ -116,3 +116,7 @@ def write_messages(hazards: list[dict], deps: Deps) -> tuple[dict[str, dict], st
     return {h["rule_id"]: template_messages(h) for h in hazards}, "template"
 
 
+def _to_jsonable(alert: dict) -> dict:
+    return {k: (str(v) if isinstance(v, pd.Timestamp) else v) for k, v in alert.items()}
+
+
