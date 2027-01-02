@@ -40,3 +40,41 @@ SYSTEM_PROMPT = (
     "air quality and UV; finally safety advice that mentions every active alert. No bullet points, no markdown."
 )
 
+REPORT_PROMPT = ChatPromptTemplate.from_messages(
+    [
+        ("system", SYSTEM_PROMPT),
+        ("human", "Facts (JSON):\n{facts}"),
+    ]
+)
+
+
+def compass(degrees: float) -> str:
+    return COMPASS[int((degrees % 360) / 22.5 + 0.5) % 16]
+
+
+def circular_mean(degrees) -> float:
+    radians = np.radians(np.asarray(degrees, dtype=float))
+    return float((np.degrees(np.arctan2(np.nanmean(np.sin(radians)), np.nanmean(np.cos(radians)))) + 360) % 360)
+
+
+def summarize_forecast(wide: pd.DataFrame) -> dict:
+    """Min / max / mean (and when the extreme happens) for each metric."""
+    summary: dict[str, dict] = {}
+    for metric in wide.columns:
+        series = pd.to_numeric(wide[metric], errors="coerce").dropna()
+        if series.empty:
+            continue
+        if metric == "wind_direction":
+            summary[metric] = {"mean_direction": round(circular_mean(series), 0), "compass": compass(circular_mean(series))}
+            continue
+        summary[metric] = {
+            "min": round(float(series.min()), 1),
+            "max": round(float(series.max()), 1),
+            "mean": round(float(series.mean()), 1),
+            "total": round(float(series.sum()), 1) if metric == "precipitation" else None,
+            "max_at": local_label(series.idxmax()),
+            "min_at": local_label(series.idxmin()),
+        }
+    return summary
+
+
