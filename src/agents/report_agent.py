@@ -136,3 +136,34 @@ def template_report(summary: dict, alerts: list[dict]) -> tuple[str, str]:
     return headline, "\n\n".join(paragraphs)
 
 
+def _validator(text: str) -> tuple[bool, str]:
+    first, _, body = text.partition("\n")
+    if not first.upper().startswith("HEADLINE:") or len(first) < 15:
+        return False, "First line must start with 'HEADLINE:'."
+    if not 400 <= len(body.strip()) <= 3000:
+        return False, f"Report body has {len(body.strip())} characters; expected 400-3000."
+    return True, ""
+
+
+def report_trigger(state: AgentState, deps: Deps) -> str | None:
+    """Return why a report is due now ('manual' | 'new_alert' | 'daily') or None."""
+    if state.get("forecast_status") != "ok":
+        return None
+    if deps.force_report:
+        return "manual"
+    persisted = state.get("persisted", {})
+    last = persisted.get("last_report_at")
+    last_ts = pd.Timestamp(last) if last else None
+
+    if state.get("new_alert") and (last_ts is None or deps.now - last_ts >= pd.Timedelta(hours=ALERT_REPORT_MIN_GAP_HOURS)):
+        return "new_alert"
+    local_now = deps.now.tz_localize("UTC").tz_convert(config.LOCAL_TIMEZONE)
+    if local_now.hour >= config.DAILY_REPORT_LOCAL_HOUR:
+        if last_ts is None:
+            return "daily"
+        last_local = last_ts.tz_localize("UTC").tz_convert(config.LOCAL_TIMEZONE)
+        if last_local.date() < local_now.date():
+            return "daily"
+    return None
+
+
