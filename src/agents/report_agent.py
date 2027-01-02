@@ -78,3 +78,61 @@ def summarize_forecast(wide: pd.DataFrame) -> dict:
     return summary
 
 
+def _facts(summary: dict, alerts: list[dict], fallback_metrics: list[str]) -> dict:
+    return {
+        "city": config.CITY,
+        "forecast": summary,
+        "units": {m: s["unit"] for m, s in config.METRICS.items()},
+        "active_alerts": [
+            {"hazard": a["title"], "severity": a["level_name"], "peak": round(a["peak_value"], 1), "unit": a["unit"],
+             "peak_time": local_label(a["peak_time"])}
+            for a in alerts
+        ],
+        "metrics_without_trained_model": fallback_metrics,
+    }
+
+
+def template_report(summary: dict, alerts: list[dict]) -> tuple[str, str]:
+    """Deterministic news-style report (the LLM fallback)."""
+    t, h = summary.get("temperature"), summary.get("humidity")
+    wind, direction = summary.get("wind_speed"), summary.get("wind_direction")
+    rain, prob = summary.get("precipitation"), summary.get("rain_probability")
+    aqi, uv = summary.get("aqi"), summary.get("uv_index")
+
+    rainy = bool((rain and (rain["total"] or 0) >= 1) or (prob and prob["max"] >= 60))
+    if alerts:
+        headline = f"{alerts[0]['title']} for Karachi" + (f" as temperatures reach {t['max']:.0f}°C" if t else "")
+    elif t:
+        headline = f"Karachi to see highs of {t['max']:.0f}°C" + (" with rain possible" if rainy else " and mostly dry conditions")
+    else:
+        headline = "Karachi weather outlook for the next 24 hours"
+
+    paragraphs = []
+    if t:
+        line = f"Temperatures in Karachi will range from {t['min']:.0f}°C to {t['max']:.0f}°C over the next 24 hours, peaking around {t['max_at']}."
+        if wind and direction:
+            line += f" Winds from the {direction['compass']} will average {wind['mean']:.0f} km/h, gusting to a forecast peak of {wind['max']:.0f} km/h."
+        paragraphs.append(line)
+    wet = []
+    if rain:
+        wet.append(f"{rain['total']:.1f} mm of rain is expected in total" if (rain["total"] or 0) >= 0.1 else "little or no rain is expected")
+    if prob:
+        wet.append(f"the chance of rain peaks at {prob['max']:.0f}%")
+    if h:
+        wet.append(f"humidity will stay between {h['min']:.0f}% and {h['max']:.0f}%")
+    if wet:
+        paragraphs.append("For the day ahead, " + ", while ".join(wet) + ".")
+    air = []
+    if aqi:
+        air.append(f"Air quality is forecast to reach an AQI of {aqi['max']:.0f} around {aqi['max_at']}")
+    if uv:
+        air.append(f"the UV index will peak at {uv['max']:.0f} around {uv['max_at']}")
+    if air:
+        paragraphs.append("; ".join(air) + ".")
+    if alerts:
+        paragraphs.append("Active alerts: " + " ".join(a["summary"] for a in alerts))
+    else:
+        paragraphs.append("No weather hazards are forecast at this time. Residents should still drink water and use sun protection during the day.")
+    return headline, "\n\n".join(paragraphs)
+
+
