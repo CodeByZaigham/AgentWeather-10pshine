@@ -167,3 +167,40 @@ def report_trigger(state: AgentState, deps: Deps) -> str | None:
     return None
 
 
+def run(state: AgentState, deps: Deps) -> dict:
+    trigger = state.get("report_trigger") or report_trigger(state, deps) or "manual"
+    summary = summarize_forecast(state["forecast"])
+    alerts = state.get("alerts", [])
+    fallback_metrics = [m for m, info in state.get("forecast_meta", {}).get("models", {}).items() if info["source"] != "champion"]
+
+    result = deps.llm.invoke(
+        agent=AGENT,
+        purpose=f"weather_report:{trigger}",
+        prompt=REPORT_PROMPT,
+        inputs={"facts": json.dumps(_facts(summary, alerts, fallback_metrics), indent=1)},
+        parser=StrOutputParser(),
+        validator=_validator,
+        temperature=0.4,
+        max_tokens=900,
+    )
+    if result.ok:
+        first, _, body = result.value.partition("\n")
+        headline, body, source, model = first.split(":", 1)[1].strip().strip("*# "), body.strip(), "llm", result.model
+    else:
+        logger.warning("%s: using template report (%s).", AGENT, result.status)
+        headline, body = template_report(summary, alerts)
+        source, model = "template", ""
+
+    report = {
+        "report_id": new_id("r_"),
+        "generated_at": deps.now,
+        "trigger": trigger,
+        "headline": headline,
+        "body": body,
+        "text_source": source,
+        "model": model,
+        "alert_count": len(alerts),
+        "run_id": deps.run_id,
+    }
+    deps.store.append(config.REPORTS, report)
+    return {"report": {**report, "generated_at": str(deps.now)}, "updates": {"last_report_at": str(deps.now)}}
